@@ -173,6 +173,26 @@ def test_udp_read_status_and_strict_dry_run_guard() -> None:
             set_reqs = [r for r in server.received_requests if r["method"] == "ES.SetMode"]
             assert len(set_reqs) == 1
             assert set_reqs[0]["params"]["config"]["passive_cfg"]["power"] == 520
+
+            # 4) Auto mode sends once, deduplicates repeats, and re-sends cleanly after reset_live_state()
+            cfg_auto = ControllerConfig(
+                discharge_mode=DischargeMode.AUTO_SELF_CONSUMPTION,
+                simulation_mode=False,
+            )
+            a1 = await driver.async_apply_action(
+                action=ControlAction.DISCHARGE, config=cfg_auto, dry_run=False
+            )
+            a2 = await driver.async_apply_action(
+                action=ControlAction.DISCHARGE, config=cfg_auto, dry_run=False
+            )
+            assert a1 is not None and a1.sent is True
+            assert a2 is not None and a2.sent is False  # deduplicated
+
+            driver.reset_live_state()
+            a3 = await driver.async_apply_action(
+                action=ControlAction.DISCHARGE, config=cfg_auto, dry_run=False
+            )
+            assert a3 is not None and a3.sent is True
         finally:
             transport.close()
 

@@ -1,4 +1,4 @@
-"""DataUpdateCoordinator combining Tibber prices, Shelly 3EM load, Marstek UDP & simulator."""
+"""DataUpdateCoordinator combining Tibber prices, Shelly 3EM load, Marstek UDP, live metering & simulator."""
 
 from __future__ import annotations
 
@@ -50,18 +50,22 @@ from .const import (
     DEFAULT_ROUND_TRIP_EFFICIENCY,
     DEFAULT_SIMULATION_MODE,
     DOMAIN,
+    MAX_SWITCH_HISTORY,
     STORAGE_KEY_PREFIX,
     STORAGE_VERSION,
 )
+from .core.live_metering import LiveMeteringTracker
 from .core.models import (
     BatteryCommand,
     BatteryStatus,
+    ControlAction,
     ControllerConfig,
     DischargeMode,
     OptimizationContext,
     OptimizationPlan,
     PriceSlot,
     SavingsState,
+    SwitchingEvent,
 )
 from .core.optimizer import OptimizationStrategy, SpreadSlotStrategy
 from .core.savings import SavingsTracker
@@ -81,17 +85,24 @@ class CoordinatorData:
 
     plan: OptimizationPlan
     battery_status: BatteryStatus
-    savings: SavingsState
+    sim_savings: SavingsState
+    live_savings: SavingsState
     config: ControllerConfig
     prices: list[PriceSlot] = field(default_factory=list)
     grid_power_w: float | None = None
     last_command: BatteryCommand | None = None
+    switch_history: list[SwitchingEvent] = field(default_factory=list)
     price_resolution: str = "QUARTER_HOURLY"
     last_error: str | None = None
 
+    @property
+    def savings(self) -> SavingsState:
+        """Backward-compatible alias for simulation savings state."""
+        return self.sim_savings
+
 
 class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
-    """Coordinates price fetching, battery telemetry, optimization and dry-run simulation."""
+    """Coordinates price fetching, battery telemetry, optimization, live metering and dry-run simulation."""
 
     def __init__(
         self,
@@ -132,8 +143,18 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.strategy: OptimizationStrategy = (
             strategy if strategy is not None else SpreadSlotStrategy()
         )
-        self.tracker = SavingsTracker()
-        self.simulator = BatterySimulator(self.tracker)
+
+        # Strictly separated accounting for dry-run simulation vs. real live operation
+        self.sim_tracker = SavingsTracker()
+        self.simulator = BatterySimulator(self.sim_tracker)
+        self.live_tracker = SavingsTracker()
+        self.live_metering = LiveMeteringTracker(self.live_tracker)
+
+        # Persistent chronological log of ON/OFF switching transitions (newest first)
+        self.switch_history: list[SwitchingEvent] = []
+        self._last_recorded_action: ControlAction | None = None
+        self._last_recorded_is_live: bool | None = None
+
         self.runtime_config: ControllerConfig = self._build_controller_config()
         self._force_price_refresh = False
 
@@ -201,12 +222,29 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
     def reload_runtime_config(self) -> None:
         """Re-read mutable runtime config parameters from the ConfigEntry."""
+        prev_sim = self.runtime_config.simulation_mode
         self.runtime_config = self._build_controller_config()
+        if prev_sim != self.runtime_config.simulation_mode:
+            # Reset driver write cache and pause inactive tracker timestamp anchor
+            reset_fn = getattr(self.battery_driver, "reset_live_state", None)
+            if callable(reset_fn):
+                reset_fn()
+            if self.runtime_config.simulation_mode:
+                self.live_metering.pause()
+            else:
+                self.sim_tracker.state.last_updated = None
+                self.sim_tracker.state.last_power_w = 0.0
 
     def needs_reload_for_options(self, entry: ConfigEntry) -> bool:
         """Return True if transport/polling parameters changed and require a full reload."""
-        new_host = str(entry.options.get(CONF_MARSTEK_HOST, entry.data.get(CONF_MARSTEK_HOST, "")) or "").strip()
-        new_port = int(entry.options.get(CONF_MARSTEK_PORT, entry.data.get(CONF_MARSTEK_PORT, DEFAULT_MARSTEK_PORT)))
+        new_host = str(
+            entry.options.get(CONF_MARSTEK_HOST, entry.data.get(CONF_MARSTEK_HOST, "")) or ""
+        ).strip()
+        new_port = int(
+            entry.options.get(
+                CONF_MARSTEK_PORT, entry.data.get(CONF_MARSTEK_PORT, DEFAULT_MARSTEK_PORT)
+            )
+        )
         new_poll = max(
             15,
             int(
@@ -223,27 +261,53 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         )
 
     async def async_initialize(self) -> None:
-        """Restore persisted simulator & savings state from Home Assistant storage."""
+        """Restore persisted simulation, live savings and switching history from HA storage."""
         stored = await self._store.async_load()
         if isinstance(stored, dict):
-            self.tracker.state = SavingsState.from_dict(stored)
-            _LOGGER.debug(
-                "Restored simulation state: soc=%.1f%%, total_savings=%.2f EUR",
-                self.tracker.state.soc_pct,
-                self.tracker.state.total_savings_eur,
-            )
+            if stored.get("schema") == 2:
+                if isinstance(stored.get("simulation"), dict):
+                    self.sim_tracker.state = SavingsState.from_dict(stored["simulation"])
+                if isinstance(stored.get("live"), dict):
+                    self.live_tracker.state = SavingsState.from_dict(stored["live"])
+                raw_history = stored.get("switch_history")
+                if isinstance(raw_history, list):
+                    restored_events: list[SwitchingEvent] = []
+                    for item in raw_history[:MAX_SWITCH_HISTORY]:
+                        if isinstance(item, dict) and item.get("timestamp"):
+                            try:
+                                restored_events.append(SwitchingEvent.from_dict(item))
+                            except (ValueError, TypeError):
+                                continue
+                    self.switch_history = restored_events
+                    if self.switch_history:
+                        latest = self.switch_history[0]
+                        try:
+                            self._last_recorded_action = ControlAction(latest.to_action)
+                        except ValueError:
+                            self._last_recorded_action = None
+                        self._last_recorded_is_live = latest.is_live
+            else:
+                # Seamless migration from v0.1.0 flat SavingsState payload
+                self.sim_tracker.state = SavingsState.from_dict(stored)
+                _LOGGER.info("Migrated v0.1.0 simulation state to schema v2")
         else:
             initial_soc = float(
                 self._get_setting(CONF_INITIAL_SIM_SOC_PCT, DEFAULT_INITIAL_SIM_SOC_PCT)
             )
-            self.tracker.state.soc_pct = max(0.0, min(100.0, initial_soc))
+            self.sim_tracker.state.soc_pct = max(0.0, min(100.0, initial_soc))
 
     async def async_persist_state(self, *, force: bool = False) -> None:
-        """Persist current simulation & savings state to HA storage (throttled)."""
+        """Persist simulation, live accounting and switching history to HA storage."""
         now_mono = time.monotonic()
         if not force and (now_mono - self._last_persist_monotonic) < _PERSIST_INTERVAL_SECONDS:
             return
-        await self._store.async_save(self.tracker.state.to_dict())
+        payload = {
+            "schema": 2,
+            "simulation": self.sim_tracker.state.to_dict(),
+            "live": self.live_tracker.state.to_dict(),
+            "switch_history": [ev.to_dict() for ev in self.switch_history[:MAX_SWITCH_HISTORY]],
+        }
+        await self._store.async_save(payload)
         self._last_persist_monotonic = now_mono
 
     async def async_set_option(self, key: str, value: Any) -> None:
@@ -260,17 +324,36 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         await self.async_request_refresh()
 
     async def async_reset_simulation(self) -> None:
-        """Reset simulated battery SoC and accumulated savings counters."""
+        """Reset simulated battery SoC and simulated savings counters only."""
         initial_soc = float(
             self._get_setting(CONF_INITIAL_SIM_SOC_PCT, DEFAULT_INITIAL_SIM_SOC_PCT)
         )
-        # If live battery SoC is available, start the fresh simulation from real SoC
-        if self.data and self.data.battery_status.available and self.data.battery_status.soc is not None:
+        if (
+            self.data
+            and self.data.battery_status.available
+            and self.data.battery_status.soc is not None
+        ):
             initial_soc = self.data.battery_status.soc
 
         ref_price = self.data.plan.current_price_eur_kwh if self.data else None
-        self.tracker.reset(
+        self.sim_tracker.reset(
             initial_soc_pct=initial_soc,
+            reference_price_eur_kwh=ref_price,
+            round_trip_efficiency=self.runtime_config.round_trip_efficiency,
+        )
+        await self.async_persist_state(force=True)
+        await self.async_request_refresh()
+
+    async def async_reset_live_stats(self) -> None:
+        """Reset live savings counters and re-anchor live stored energy cost."""
+        live_soc = (
+            self.data.battery_status.soc
+            if self.data and self.data.battery_status.available and self.data.battery_status.soc is not None
+            else self.live_tracker.state.soc_pct
+        )
+        ref_price = self.data.plan.current_price_eur_kwh if self.data else None
+        self.live_tracker.reset(
+            initial_soc_pct=live_soc,
             reference_price_eur_kwh=ref_price,
             round_trip_efficiency=self.runtime_config.round_trip_efficiency,
         )
@@ -295,11 +378,53 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             return value * 1000.0
         return value
 
+    def _record_switch_event_if_changed(
+        self,
+        *,
+        now: Any,
+        new_action: ControlAction,
+        is_live: bool,
+        command: BatteryCommand | None,
+        price_eur_kwh: float | None,
+        soc_pct: float | None,
+        reason: str,
+    ) -> bool:
+        """Append a SwitchingEvent whenever the action or live/simulation mode changes."""
+        if (
+            self._last_recorded_action == new_action
+            and self._last_recorded_is_live == is_live
+        ):
+            return False
+
+        from_label = (
+            self._last_recorded_action.value
+            if self._last_recorded_action is not None
+            else "startup"
+        )
+        event = SwitchingEvent(
+            timestamp=now,
+            from_action=from_label,
+            to_action=new_action.value,
+            is_live=is_live,
+            command_mode=command.mode if command else None,
+            command_power_w=command.power_w if command else None,
+            price_eur_kwh=price_eur_kwh,
+            soc_pct=soc_pct,
+            reason=reason,
+            sent=bool(command.sent) if command else False,
+        )
+        self.switch_history.insert(0, event)
+        del self.switch_history[MAX_SWITCH_HISTORY:]
+        self._last_recorded_action = new_action
+        self._last_recorded_is_live = is_live
+        return True
+
     async def _async_update_data(self) -> CoordinatorData:
-        """Fetch Tibber prices & Marstek status, run optimizer, step simulator."""
+        """Fetch Tibber prices & Marstek status, run optimizer, step active tracker & apply control."""
         now = dt_util.now()
-        self.runtime_config = self._build_controller_config()
+        self.reload_runtime_config()
         cfg = self.runtime_config
+        is_live = not cfg.simulation_mode
 
         home_id = self.entry.data.get(CONF_TIBBER_HOME_ID)
         force_refresh = self._force_price_refresh
@@ -317,30 +442,46 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         battery_status = await self.battery_driver.async_get_status()
         grid_power_w = self._read_grid_power_w()
 
-        # Choose SoC source: digital twin in simulation mode, real battery in live mode
-        if cfg.simulation_mode:
-            planning_soc = self.simulator.state.soc_pct
-        elif battery_status.available and battery_status.soc is not None:
-            planning_soc = battery_status.soc
-        else:
-            planning_soc = self.simulator.state.soc_pct
-
-        # Ensure initial stored price is anchored to real Tibber price before planning
         current_price_slot = next((s for s in prices if s.contains(now)), None)
-        ref_price = current_price_slot.total if current_price_slot else (prices[0].total if prices else None)
-        self.tracker.initialize_stored_price_if_needed(ref_price, cfg.round_trip_efficiency)
+        ref_price = (
+            current_price_slot.total
+            if current_price_slot
+            else (prices[0].total if prices else None)
+        )
+
+        # Update live metering FIRST in live mode so the optimizer sees the real live
+        # SoC and up-to-date live weighted stored-energy cost!
+        if is_live:
+            self.live_metering.step(
+                now=now,
+                battery_status=battery_status,
+                price_eur_kwh=ref_price,
+                grid_power_w=grid_power_w,
+                config=cfg,
+            )
+            if battery_status.available and battery_status.soc is not None:
+                planning_soc = battery_status.soc
+            else:
+                planning_soc = self.live_tracker.state.soc_pct
+            stored_price_for_plan = self.live_tracker.state.avg_stored_price_eur_kwh
+        else:
+            self.sim_tracker.initialize_stored_price_if_needed(
+                ref_price, cfg.round_trip_efficiency
+            )
+            planning_soc = self.sim_tracker.state.soc_pct
+            stored_price_for_plan = self.sim_tracker.state.avg_stored_price_eur_kwh
 
         context = OptimizationContext(current_grid_power_w=grid_power_w)
         plan = self.strategy.plan(
             now=now,
             prices=prices,
             current_soc_pct=planning_soc,
-            stored_energy_price_eur_kwh=self.tracker.state.avg_stored_price_eur_kwh,
+            stored_energy_price_eur_kwh=stored_price_for_plan,
             config=cfg,
             context=context,
         )
 
-        # Advance virtual battery twin in simulation mode
+        # Step digital twin only in simulation mode
         if cfg.simulation_mode:
             self.simulator.step(
                 now=now,
@@ -349,7 +490,6 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 grid_power_w=grid_power_w,
                 config=cfg,
             )
-            await self.async_persist_state(force=False)
 
         last_command: BatteryCommand | None = None
         last_error: str | None = battery_status.last_error
@@ -364,15 +504,28 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             last_error = str(err)
             _LOGGER.warning("Marstek command execution failed: %s", err)
 
+        state_changed = self._record_switch_event_if_changed(
+            now=now,
+            new_action=plan.current_action,
+            is_live=is_live,
+            command=last_command,
+            price_eur_kwh=plan.current_price_eur_kwh,
+            soc_pct=planning_soc,
+            reason=plan.current_reason,
+        )
+        await self.async_persist_state(force=state_changed)
+
         resolution = getattr(self.price_provider, "last_resolution", "QUARTER_HOURLY")
         return CoordinatorData(
             plan=plan,
             battery_status=battery_status,
-            savings=self.tracker.state,
+            sim_savings=self.sim_tracker.state,
+            live_savings=self.live_tracker.state,
             config=cfg,
             prices=prices,
             grid_power_w=grid_power_w,
             last_command=last_command,
+            switch_history=list(self.switch_history),
             price_resolution=str(resolution),
             last_error=last_error,
         )

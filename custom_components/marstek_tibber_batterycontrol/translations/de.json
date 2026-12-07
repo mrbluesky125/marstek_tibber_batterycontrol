@@ -66,19 +66,32 @@
           "idle": "Deaktiviert"
         }
       },
+      "next_charge_start": { "name": "Nächster Ladestart" },
+      "next_discharge_start": { "name": "Nächster Entladestart" },
+      "last_switch_time": { "name": "Letzter Schaltzeitpunkt" },
       "current_price": { "name": "Aktueller Strompreis" },
       "break_even_discharge_price": { "name": "Break-Even Entladepreis" },
       "daily_price_spread": { "name": "Tages-Preisspanne" },
+      "marstek_soc": { "name": "Marstek Akkustand (Live)" },
+      "marstek_power": { "name": "Marstek Leistung (Live)" },
+      "marstek_operating_mode": { "name": "Marstek Betriebsmodus (Live)" },
+      "live_stored_price": { "name": "Speicher-Einkaufspreis (Live)" },
+      "live_daily_savings": { "name": "Tagesersparnis (Live)" },
+      "live_total_savings": { "name": "Gesamtersparnis (Live)" },
+      "live_charged_energy": { "name": "Geladene Energie (Live)" },
+      "live_discharged_energy": { "name": "Entladene Energie (Live)" },
       "simulated_soc": { "name": "Simulierter Akkustand (SoC)" },
       "simulated_power": { "name": "Simulierte Batterieleistung" },
       "simulated_stored_price": { "name": "Simulierter Speicher-Einkaufspreis" },
       "simulated_daily_savings": { "name": "Simulierte Tagesersparnis" },
       "simulated_total_savings": { "name": "Simulierte Gesamtersparnis" },
       "simulated_charged_energy": { "name": "Simulierte Ladeenergie" },
-      "simulated_discharged_energy": { "name": "Simulierte Entladeenergie" },
-      "marstek_soc": { "name": "Marstek Akkustand (Live)" },
-      "marstek_power": { "name": "Marstek Leistung (Live)" },
-      "marstek_operating_mode": { "name": "Marstek Betriebsmodus (Live)" }
+      "simulated_discharged_energy": { "name": "Simulierte Entladeenergie" }
+    },
+    "binary_sensor": {
+      "charging_active": { "name": "Ladevorgang aktiv" },
+      "discharging_active": { "name": "Entladevorgang aktiv" },
+      "marstek_connected": { "name": "Marstek erreichbar" }
     },
     "switch": {
       "simulation_mode": { "name": "Simulationsmodus (Dry-Run)" },
@@ -94,6 +107,7 @@
     },
     "button": {
       "refresh_prices": { "name": "Preise & Plan aktualisieren" },
+      "reset_live_stats": { "name": "Live-Statistik zurücksetzen" },
       "reset_simulation": { "name": "Simulation zurücksetzen" }
     }
   }

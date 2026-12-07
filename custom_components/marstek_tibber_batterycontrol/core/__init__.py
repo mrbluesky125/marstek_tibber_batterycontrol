@@ -1,5 +1,6 @@
 """Platform-independent core package for Marstek Tibber Battery Control."""
 
+from .live_metering import LiveMeteringResult, LiveMeteringTracker
 from .models import (
     BatteryCommand,
     BatteryStatus,
@@ -8,10 +9,12 @@ from .models import (
     DischargeMode,
     OptimizationContext,
     OptimizationPlan,
+    PlannedWindow,
     PlanSlot,
     PriceSlot,
     SavingsState,
     SimulationStepResult,
+    SwitchingEvent,
 )
 from .optimizer import OptimizationStrategy, SpreadSlotStrategy
 from .savings import SavingsTracker, split_efficiency
@@ -24,14 +27,18 @@ __all__ = [
     "ControlAction",
     "ControllerConfig",
     "DischargeMode",
+    "LiveMeteringResult",
+    "LiveMeteringTracker",
     "OptimizationContext",
     "OptimizationPlan",
     "OptimizationStrategy",
     "PlanSlot",
+    "PlannedWindow",
     "PriceSlot",
     "SavingsState",
     "SavingsTracker",
     "SimulationStepResult",
     "SpreadSlotStrategy",
+    "SwitchingEvent",
     "split_efficiency",
 ]

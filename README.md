@@ -14,13 +14,18 @@ Lokale, preisbasierte Eigensteuerung und Simulation für den **Marstek Venus E 3
   - Berechnet den optimalen 24–48h-Fahrplan per dynamischer Programmierung (1D-DP) unter Berücksichtigung von **Round-Trip-Wirkungsgrad** (Standard 80 %), **Batterie-Zyklenkosten** (Standard 0,04 €/kWh) und **Mindestmarge**.
   - **Streng kausal:** Plant Entladungen nur mit tatsächlich verfügbarer Energie, erkennt mehrere lohnende Zyklen pro Tag (z. B. Nacht-Tief + Mittags-Tief) und nutzt negative Strompreise aus.
   - Schützt bereits gespeicherte Energie davor, unter ihrem gewichteten Einkaufspreis entladen zu werden.
-- **Digitaler Akku-Zwilling + Ersparnis-Tracking mit Shelly 3EM:**
-  - Liest deine bestehende Shelly-3EM-Netzleistungs-Entität in Home Assistant mit.
-  - Simuliert SoC, Lade-/Entladeleistung, gewichteten Speicher-Einkaufspreis sowie **tägliche und gesamte Ersparnis in €** (persistent über HA-Neustarts hinweg).
+- **Live-Betrieb mit echter Ersparnis-Messung (`LiveMeteringTracker`):**
+  - Komplett getrennt von der Simulation: Sobald du den Simulationsmodus ausschaltest, schaltet die Planung sofort auf den **echten Marstek-SoC** und den **echten Live-Einstandspreis** um und rechnet den Fahrplan direkt neu aus.
+  - Berechnet aus der real gemessenen Marstek-Leistung (`marstek_power`), dem Shelly 3EM (`echte Hauslast = Shelly − Marstek`) und dem Tibber-Preis deine **echte Live-Tagesersparnis** und **Live-Gesamtersparnis in €**.
+- **Schaltprotokoll & Zukunfts-Visualisierung:**
+  - Persistentes Schaltprotokoll (`Letzter Schaltzeitpunkt` + Attribut `history`): zeigt exakt, wann Laden/Entladen ein- und ausgeschaltet wurde (Uhrzeit, Modus `LIVE`/`SIM`, Preis, SoC, Status).
+  - Ein-/Aus-Zeitleisten über `binary_sensor` (`Ladevorgang aktiv`, `Entladevorgang aktiv`, `Marstek erreichbar`) sowie Zeitstempel für `Nächster Ladestart` & `Nächster Entladestart`.
+  - Zukunfts-Fahrplan (`schedule` + zusammengefasste `planned_windows`) für **ApexCharts** (Preislinie + grüne Ladebalken + orange Entladebalken + SoC-Kurve) und eine übersichtliche Markdown-Tabelle.
+- **Digitaler Akku-Zwilling (Dry-Run-Simulation mit Shelly 3EM):**
+  - Liest deine bestehende Shelly-3EM-Netzleistungs-Entität in Home Assistant mit und simuliert SoC, Leistung und Ersparnis risikofrei im Trockenlauf.
 - **Lokale WLAN-Anbindung an den Marstek Venus E 3.0 (UDP Open API, Port 30000):**
   - Keine Marstek-Cloud erforderlich; strikt sequentielle Requests mit Rate-Limiting zum Schutz des WLAN-Moduls.
-  - Kann in v1 komplett **ohne** konfigurierte Marstek-IP (reine Offline-Simulation) oder **Read-Only** zum Mitlesen des echten Akku-SoC betrieben werden.
-- **Dashboard- & Graph-fertig:** Alle Sensoren unterstützen HA-Langzeitstatistiken; zusätzlich enthalten `Planned Action` und `Current Electricity Price` kompakte Zeitreihen-Attribute für **ApexCharts** / **Plotly**.
+  - Kann komplett **ohne** konfigurierte Marstek-IP (reine Offline-Simulation), **Read-Only** oder im **Live-Betrieb** betrieben werden.
 
 ---
 

@@ -81,6 +81,20 @@ def test_high_spread_charges_cheap_and_discharges_expensive() -> None:
     # Strictly causal: first charge occurs strictly before first discharge
     assert charge_slots[0].starts_at < discharge_slots[0].starts_at
 
+    # Contiguous future windows for Markdown / ApexCharts overview
+    assert len(plan.windows) == 2
+    assert plan.windows[0].action == ControlAction.CHARGE
+    assert plan.windows[1].action == ControlAction.DISCHARGE
+    assert plan.windows[0].ends_at <= plan.windows[1].starts_at
+
+    # Chart serialization provides separate positive charge/discharge bars & action codes
+    chg_chart = charge_slots[0].to_chart_dict()
+    dis_chart = discharge_slots[0].to_chart_dict()
+    assert chg_chart["charge_power_w"] > 0 and chg_chart["discharge_power_w"] == 0
+    assert chg_chart["action_code"] == 1
+    assert dis_chart["discharge_power_w"] > 0 and dis_chart["charge_power_w"] == 0
+    assert dis_chart["action_code"] == -1
+
 
 def test_flat_spread_below_break_even_holds_without_cycling() -> None:
     """When price spread does not cover efficiency loss + cycle cost, stay in HOLD."""

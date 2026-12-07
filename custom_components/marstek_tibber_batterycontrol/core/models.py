@@ -134,13 +134,106 @@ class PlanSlot:
 
     def to_chart_dict(self) -> dict[str, Any]:
         """Serialize compactly for Home Assistant dashboards (ApexCharts / Plotly)."""
+        action_code = (
+            1
+            if self.action == ControlAction.CHARGE
+            else (-1 if self.action == ControlAction.DISCHARGE else 0)
+        )
+        charge_w = round(max(0.0, self.target_power_w), 1)
+        discharge_w = round(max(0.0, -self.target_power_w), 1)
         return {
             "starts_at": self.starts_at.isoformat(),
+            "ends_at": self.ends_at.isoformat(),
             "price": round(self.price_eur_kwh, 5),
             "action": self.action.value,
+            "action_code": action_code,
             "target_power_w": round(self.target_power_w, 1),
+            "charge_power_w": charge_w,
+            "discharge_power_w": discharge_w,
             "projected_soc": round(self.projected_soc_pct, 1),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedWindow:
+    """Contiguous planned CHARGE or DISCHARGE time block for clear UI display."""
+
+    action: ControlAction
+    starts_at: datetime
+    ends_at: datetime
+    avg_price_eur_kwh: float
+    min_price_eur_kwh: float
+    max_price_eur_kwh: float
+    target_soc_pct: float
+    slot_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize for Home Assistant sensor attributes / Markdown tables."""
+        return {
+            "action": self.action.value,
+            "starts_at": self.starts_at.isoformat(),
+            "ends_at": self.ends_at.isoformat(),
+            "avg_price": round(self.avg_price_eur_kwh, 4),
+            "min_price": round(self.min_price_eur_kwh, 4),
+            "max_price": round(self.max_price_eur_kwh, 4),
+            "target_soc": round(self.target_soc_pct, 1),
+            "slots": self.slot_count,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SwitchingEvent:
+    """Recorded transition when charging or discharging is turned on/off or mode switches."""
+
+    timestamp: datetime
+    from_action: str
+    to_action: str
+    is_live: bool
+    command_mode: str | None
+    command_power_w: int | None
+    price_eur_kwh: float | None
+    soc_pct: float | None
+    reason: str
+    sent: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize for persistent HA storage and dashboard Markdown tables."""
+        return {
+            "timestamp": self.timestamp.isoformat(),
+            "from_action": self.from_action,
+            "to_action": self.to_action,
+            "mode": "live" if self.is_live else "simulation",
+            "command_mode": self.command_mode,
+            "command_power_w": self.command_power_w,
+            "price_eur_kwh": round(self.price_eur_kwh, 4) if self.price_eur_kwh is not None else None,
+            "soc_pct": round(self.soc_pct, 1) if self.soc_pct is not None else None,
+            "reason": self.reason,
+            "sent": self.sent,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SwitchingEvent:
+        """Restore a SwitchingEvent from persistent storage."""
+        return cls(
+            timestamp=datetime.fromisoformat(str(data["timestamp"])),
+            from_action=str(data.get("from_action", "unknown")),
+            to_action=str(data.get("to_action", "unknown")),
+            is_live=str(data.get("mode", "simulation")) == "live",
+            command_mode=data.get("command_mode"),
+            command_power_w=(
+                int(data["command_power_w"])
+                if data.get("command_power_w") is not None
+                else None
+            ),
+            price_eur_kwh=(
+                float(data["price_eur_kwh"])
+                if data.get("price_eur_kwh") is not None
+                else None
+            ),
+            soc_pct=float(data["soc_pct"]) if data.get("soc_pct") is not None else None,
+            reason=str(data.get("reason", "")),
+            sent=bool(data.get("sent", False)),
+        )
 
 
 @dataclass(slots=True)
@@ -159,6 +252,7 @@ class OptimizationPlan:
     next_discharge_start: datetime | None
     expected_profit_eur: float = 0.0
     slots: list[PlanSlot] = field(default_factory=list)
+    windows: list[PlannedWindow] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)

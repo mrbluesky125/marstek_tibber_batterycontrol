@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "marstek_tibber_batterycontrol"
 NAME = "Marstek Tibber Battery Control"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 # Config & options keys
 CONF_TIBBER_TOKEN = "tibber_token"
@@ -46,9 +46,10 @@ DEFAULT_SIMULATION_MODE = True
 DEFAULT_CONTROLLER_ENABLED = True
 DEFAULT_INITIAL_SIM_SOC_PCT = 20.0
 
-# Storage
+# Storage (keep HA Store version 1 and version payload schema internally for cross-HA compatibility)
 STORAGE_VERSION = 1
 STORAGE_KEY_PREFIX = f"{DOMAIN}_state"
+MAX_SWITCH_HISTORY = 50
 
 # Tibber API
 TIBBER_API_URL = "https://api.tibber.com/v1-beta/gql"
@@ -60,4 +61,4 @@ MARSTEK_UDP_TIMEOUT_SECONDS = 4.0
 MARSTEK_MIN_SET_MODE_INTERVAL_SECONDS = 15.0
 MARSTEK_PASSIVE_CD_TIME_SECONDS = 120
 
-PLATFORMS = ["sensor", "switch", "number", "button"]
+PLATFORMS = ["sensor", "binary_sensor", "switch", "number", "button"]

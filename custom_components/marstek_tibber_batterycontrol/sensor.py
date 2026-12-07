@@ -1,4 +1,4 @@
-"""Sensor entities for pricing, schedule, live Marstek telemetry, simulation & EUR savings."""
+"""Sensor entities for pricing, future schedule, switching log, live savings & simulation."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
 from .coordinator import CoordinatorData, MarstekTibberCoordinator
-from .core.models import ControlAction
+from .core.models import ControlAction, SavingsState
 from .entity import MarstekTibberEntity
 
 PRICE_UNIT = "EUR/kWh"
@@ -38,6 +38,7 @@ def _planned_action_attrs(data: CoordinatorData) -> dict[str, Any]:
     plan = data.plan
     attrs: dict[str, Any] = {
         "reason": plan.current_reason,
+        "operation_mode": "simulation" if data.config.simulation_mode else "live",
         "simulation_mode": data.config.simulation_mode,
         "controller_enabled": data.config.controller_enabled,
         "price_resolution": data.price_resolution,
@@ -49,6 +50,7 @@ def _planned_action_attrs(data: CoordinatorData) -> dict[str, Any]:
             plan.next_discharge_start.isoformat() if plan.next_discharge_start else None
         ),
         "grid_power_w": round(data.grid_power_w, 1) if data.grid_power_w is not None else None,
+        "planned_windows": [w.to_dict() for w in plan.windows],
         "schedule": [slot.to_chart_dict() for slot in plan.slots],
     }
     if data.last_command is not None:
@@ -82,8 +84,7 @@ def _current_price_attrs(data: CoordinatorData) -> dict[str, Any]:
     }
 
 
-def _daily_savings_attrs(data: CoordinatorData) -> dict[str, Any]:
-    s = data.savings
+def _savings_attrs(s: SavingsState, grid_power_w: float | None) -> dict[str, Any]:
     return {
         "daily_cost_without_battery_eur": round(s.daily_cost_without_battery_eur, 4),
         "daily_cost_with_battery_eur": round(s.daily_cost_with_battery_eur, 4),
@@ -91,9 +92,18 @@ def _daily_savings_attrs(data: CoordinatorData) -> dict[str, Any]:
         "daily_discharged_kwh": round(s.daily_discharged_kwh, 3),
         "avg_stored_price_eur_kwh": round(s.avg_stored_price_eur_kwh, 5),
         "shelly_grid_power_w": (
-            round(data.grid_power_w, 1) if data.grid_power_w is not None else None
+            round(grid_power_w, 1) if grid_power_w is not None else None
         ),
         "last_reset_date": s.last_reset_date,
+    }
+
+
+def _switch_history_attrs(data: CoordinatorData) -> dict[str, Any]:
+    latest = data.switch_history[0].to_dict() if data.switch_history else None
+    return {
+        "last_event": latest,
+        "event_count": len(data.switch_history),
+        "history": [ev.to_dict() for ev in data.switch_history[:30]],
     }
 
 
@@ -111,7 +121,7 @@ def _marstek_status_attrs(data: CoordinatorData) -> dict[str, Any]:
 
 
 SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
-    # --- Planning & Pricing ---
+    # --- Planning, Future Windows & Switching Log ---
     MarstekTibberSensorDescription(
         key="planned_action",
         translation_key="planned_action",
@@ -121,6 +131,29 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         value_fn=lambda d: d.plan.current_action.value,
         attrs_fn=_planned_action_attrs,
     ),
+    MarstekTibberSensorDescription(
+        key="next_charge_start",
+        translation_key="next_charge_start",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        icon="mdi:battery-clock-outline",
+        value_fn=lambda d: d.plan.next_charge_start,
+    ),
+    MarstekTibberSensorDescription(
+        key="next_discharge_start",
+        translation_key="next_discharge_start",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        icon="mdi:clock-start",
+        value_fn=lambda d: d.plan.next_discharge_start,
+    ),
+    MarstekTibberSensorDescription(
+        key="last_switch_time",
+        translation_key="last_switch_time",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        icon="mdi:history",
+        value_fn=lambda d: d.switch_history[0].timestamp if d.switch_history else None,
+        attrs_fn=_switch_history_attrs,
+    ),
+    # --- Pricing ---
     MarstekTibberSensorDescription(
         key="current_price",
         translation_key="current_price",
@@ -161,77 +194,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
             else None
         ),
     ),
-    # --- Digital Twin Simulation & Savings ---
-    MarstekTibberSensorDescription(
-        key="simulated_soc",
-        translation_key="simulated_soc",
-        device_class=SensorDeviceClass.BATTERY,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=PERCENTAGE,
-        suggested_display_precision=1,
-        value_fn=lambda d: round(d.savings.soc_pct, 2),
-    ),
-    MarstekTibberSensorDescription(
-        key="simulated_power",
-        translation_key="simulated_power",
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=UnitOfPower.WATT,
-        suggested_display_precision=0,
-        icon="mdi:flash",
-        value_fn=lambda d: round(d.savings.last_power_w, 1),
-    ),
-    MarstekTibberSensorDescription(
-        key="simulated_stored_price",
-        translation_key="simulated_stored_price",
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=PRICE_UNIT,
-        suggested_display_precision=4,
-        icon="mdi:tag-outline",
-        value_fn=lambda d: round(d.savings.avg_stored_price_eur_kwh, 5),
-    ),
-    MarstekTibberSensorDescription(
-        key="simulated_daily_savings",
-        translation_key="simulated_daily_savings",
-        device_class=SensorDeviceClass.MONETARY,
-        state_class=SensorStateClass.TOTAL,
-        native_unit_of_measurement=CURRENCY_EUR,
-        suggested_display_precision=2,
-        icon="mdi:piggy-bank-outline",
-        value_fn=lambda d: round(d.savings.daily_savings_eur, 4),
-        attrs_fn=_daily_savings_attrs,
-    ),
-    MarstekTibberSensorDescription(
-        key="simulated_total_savings",
-        translation_key="simulated_total_savings",
-        device_class=SensorDeviceClass.MONETARY,
-        state_class=SensorStateClass.TOTAL,
-        native_unit_of_measurement=CURRENCY_EUR,
-        suggested_display_precision=2,
-        icon="mdi:cash-multiple",
-        value_fn=lambda d: round(d.savings.total_savings_eur, 4),
-    ),
-    MarstekTibberSensorDescription(
-        key="simulated_charged_energy",
-        translation_key="simulated_charged_energy",
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=3,
-        icon="mdi:battery-charging",
-        value_fn=lambda d: round(d.savings.total_charged_kwh, 4),
-    ),
-    MarstekTibberSensorDescription(
-        key="simulated_discharged_energy",
-        translation_key="simulated_discharged_energy",
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=3,
-        icon="mdi:battery-arrow-down",
-        value_fn=lambda d: round(d.savings.total_discharged_kwh, 4),
-    ),
-    # --- Live Marstek Venus E 3.0 Read-Only Telemetry ---
+    # --- Live Operation Telemetry & Real EUR Savings ---
     MarstekTibberSensorDescription(
         key="marstek_soc",
         translation_key="marstek_soc",
@@ -263,6 +226,126 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         translation_key="marstek_operating_mode",
         icon="mdi:cog-outline",
         value_fn=lambda d: d.battery_status.operating_mode,
+    ),
+    MarstekTibberSensorDescription(
+        key="live_stored_price",
+        translation_key="live_stored_price",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PRICE_UNIT,
+        suggested_display_precision=4,
+        icon="mdi:tag-check-outline",
+        value_fn=lambda d: round(d.live_savings.avg_stored_price_eur_kwh, 5),
+    ),
+    MarstekTibberSensorDescription(
+        key="live_daily_savings",
+        translation_key="live_daily_savings",
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        native_unit_of_measurement=CURRENCY_EUR,
+        suggested_display_precision=2,
+        icon="mdi:piggy-bank",
+        value_fn=lambda d: round(d.live_savings.daily_savings_eur, 4),
+        attrs_fn=lambda d: _savings_attrs(d.live_savings, d.grid_power_w),
+    ),
+    MarstekTibberSensorDescription(
+        key="live_total_savings",
+        translation_key="live_total_savings",
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        native_unit_of_measurement=CURRENCY_EUR,
+        suggested_display_precision=2,
+        icon="mdi:cash-check",
+        value_fn=lambda d: round(d.live_savings.total_savings_eur, 4),
+    ),
+    MarstekTibberSensorDescription(
+        key="live_charged_energy",
+        translation_key="live_charged_energy",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=3,
+        icon="mdi:battery-charging-100",
+        value_fn=lambda d: round(d.live_savings.total_charged_kwh, 4),
+    ),
+    MarstekTibberSensorDescription(
+        key="live_discharged_energy",
+        translation_key="live_discharged_energy",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=3,
+        icon="mdi:battery-arrow-down-outline",
+        value_fn=lambda d: round(d.live_savings.total_discharged_kwh, 4),
+    ),
+    # --- Digital Twin Simulation (Dry-Run) ---
+    MarstekTibberSensorDescription(
+        key="simulated_soc",
+        translation_key="simulated_soc",
+        device_class=SensorDeviceClass.BATTERY,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        suggested_display_precision=1,
+        value_fn=lambda d: round(d.sim_savings.soc_pct, 2),
+    ),
+    MarstekTibberSensorDescription(
+        key="simulated_power",
+        translation_key="simulated_power",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+        icon="mdi:flash",
+        value_fn=lambda d: round(d.sim_savings.last_power_w, 1),
+    ),
+    MarstekTibberSensorDescription(
+        key="simulated_stored_price",
+        translation_key="simulated_stored_price",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PRICE_UNIT,
+        suggested_display_precision=4,
+        icon="mdi:tag-outline",
+        value_fn=lambda d: round(d.sim_savings.avg_stored_price_eur_kwh, 5),
+    ),
+    MarstekTibberSensorDescription(
+        key="simulated_daily_savings",
+        translation_key="simulated_daily_savings",
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        native_unit_of_measurement=CURRENCY_EUR,
+        suggested_display_precision=2,
+        icon="mdi:piggy-bank-outline",
+        value_fn=lambda d: round(d.sim_savings.daily_savings_eur, 4),
+        attrs_fn=lambda d: _savings_attrs(d.sim_savings, d.grid_power_w),
+    ),
+    MarstekTibberSensorDescription(
+        key="simulated_total_savings",
+        translation_key="simulated_total_savings",
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        native_unit_of_measurement=CURRENCY_EUR,
+        suggested_display_precision=2,
+        icon="mdi:cash-multiple",
+        value_fn=lambda d: round(d.sim_savings.total_savings_eur, 4),
+    ),
+    MarstekTibberSensorDescription(
+        key="simulated_charged_energy",
+        translation_key="simulated_charged_energy",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=3,
+        icon="mdi:battery-charging",
+        value_fn=lambda d: round(d.sim_savings.total_charged_kwh, 4),
+    ),
+    MarstekTibberSensorDescription(
+        key="simulated_discharged_energy",
+        translation_key="simulated_discharged_energy",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=3,
+        icon="mdi:battery-arrow-down",
+        value_fn=lambda d: round(d.sim_savings.total_discharged_kwh, 4),
     ),
 )
 
@@ -303,7 +386,7 @@ class MarstekTibberSensor(MarstekTibberEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Return extra attributes (e.g. schedule and price lists for graphs)."""
+        """Return extra attributes (e.g. schedule, planned windows and switch history)."""
         if self.coordinator.data is None or self.entity_description.attrs_fn is None:
             return None
         return self.entity_description.attrs_fn(self.coordinator.data)

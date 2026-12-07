@@ -30,6 +30,12 @@ BUTTON_DESCRIPTIONS: tuple[MarstekTibberButtonDescription, ...] = (
         press_fn=lambda c: c.async_force_refresh_prices(),
     ),
     MarstekTibberButtonDescription(
+        key="reset_live_stats",
+        translation_key="reset_live_stats",
+        icon="mdi:counter",
+        press_fn=lambda c: c.async_reset_live_stats(),
+    ),
+    MarstekTibberButtonDescription(
         key="reset_simulation",
         translation_key="reset_simulation",
         icon="mdi:restart",

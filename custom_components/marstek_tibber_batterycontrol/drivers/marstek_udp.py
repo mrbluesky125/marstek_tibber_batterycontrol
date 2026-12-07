@@ -99,6 +99,11 @@ class MarstekUdpDriver:
         """Return True if a physical Marstek host address is configured."""
         return bool(self._host)
 
+    def reset_live_state(self) -> None:
+        """Reset cached live mode/rate-limit state when toggling simulation mode."""
+        self._last_live_mode = None
+        self._last_set_mode_monotonic = 0.0
+
     def _allocate_id(self) -> int:
         """Return the next positive integer JSON-RPC message ID."""
         msg_id = self._next_id

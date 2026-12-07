@@ -1,0 +1,135 @@
+"""Unit tests for LiveMeteringTracker and SwitchingEvent serialization."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from custom_components.marstek_tibber_batterycontrol.core.live_metering import (
+    LiveMeteringTracker,
+)
+from custom_components.marstek_tibber_batterycontrol.core.models import (
+    BatteryStatus,
+    ControllerConfig,
+    SavingsState,
+    SwitchingEvent,
+)
+from custom_components.marstek_tibber_batterycontrol.core.savings import SavingsTracker
+
+
+def test_live_metering_charge_discharge_and_house_load_reconstruction() -> None:
+    """Live metering tracks real Marstek power, reconstructs house load from Shelly 3EM and computes exact EUR savings."""
+    cfg = ControllerConfig(
+        capacity_kwh=5.12,
+        min_soc_pct=10.0,
+        max_soc_pct=95.0,
+        round_trip_efficiency=0.80,
+    )
+    t0 = datetime(2026, 12, 7, 2, 0, tzinfo=UTC)
+    live = LiveMeteringTracker(
+        SavingsTracker(
+            SavingsState(
+                soc_pct=10.0,
+                last_updated=t0,
+                initialized_from_price=True,
+                avg_stored_price_eur_kwh=0.30,
+            )
+        )
+    )
+
+    # 1) Live battery charges at +2000 W for 15 min (= 0.50 kWh AC) at 0.16 EUR/kWh.
+    #    House consumes 300 W, so Shelly 3EM measures +2300 W net grid import.
+    res_chg = live.step(
+        now=t0 + timedelta(minutes=15),
+        battery_status=BatteryStatus(available=True, soc=18.7, power_w=2000.0),
+        price_eur_kwh=0.16,
+        grid_power_w=2300.0,
+        config=cfg,
+    )
+    assert res_chg.charged_ac_kwh == pytest.approx(0.50, rel=1e-4)
+    # Effective stored price per deliverable AC kWh = 0.16 / 0.80 = 0.20 EUR/kWh
+    assert res_chg.avg_stored_price_eur_kwh == pytest.approx(0.20, rel=1e-4)
+    # Reconstructed house load = 2300 - 2000 = 300 W -> 0.075 kWh * 0.16 = 0.012 EUR without battery
+    assert live.state.daily_cost_without_battery_eur == pytest.approx(0.012, abs=1e-5)
+
+    # 2) Jump to evening (pause & re-anchor at 18:00, then discharge -800 W for 15 min = 0.20 kWh AC at 0.40 EUR/kWh).
+    #    House consumes 1000 W, battery supplies 800 W (-800 W), so Shelly 3EM measures +200 W net grid import.
+    t_evening = datetime(2026, 12, 7, 18, 0, tzinfo=UTC)
+    live.pause()
+    live.step(
+        now=t_evening,
+        battery_status=BatteryStatus(available=True, soc=18.7, power_w=0.0),
+        price_eur_kwh=0.40,
+        grid_power_w=1000.0,
+        config=cfg,
+    )
+    res_dis = live.step(
+        now=t_evening + timedelta(minutes=15),
+        battery_status=BatteryStatus(available=True, soc=14.3, power_w=-800.0),
+        price_eur_kwh=0.40,
+        grid_power_w=200.0,
+        config=cfg,
+    )
+    assert res_dis.discharged_ac_kwh == pytest.approx(0.20, rel=1e-4)
+    # Exact realized savings = 0.20 kWh * (0.40 - 0.20) = 0.04 EUR
+    assert res_dis.savings_delta_eur == pytest.approx(0.04, abs=1e-4)
+    assert live.state.daily_savings_eur == pytest.approx(0.04, abs=1e-4)
+    assert live.state.total_savings_eur == pytest.approx(0.04, abs=1e-4)
+    assert live.state.total_charged_kwh == pytest.approx(0.50, rel=1e-4)
+    assert live.state.total_discharged_kwh == pytest.approx(0.20, rel=1e-4)
+
+
+def test_live_metering_ignores_standby_deadband_and_unavailable_gaps() -> None:
+    """Tiny standby noise (<15 W) and offline battery periods must not accumulate fake energy."""
+    cfg = ControllerConfig()
+    t0 = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
+    live = LiveMeteringTracker(
+        SavingsTracker(SavingsState(soc_pct=50.0, last_updated=t0, initialized_from_price=True))
+    )
+
+    # Deadband: 10 W standby noise
+    r_noise = live.step(
+        now=t0 + timedelta(minutes=10),
+        battery_status=BatteryStatus(available=True, soc=50.0, power_w=10.0),
+        price_eur_kwh=0.25,
+        grid_power_w=300.0,
+        config=cfg,
+    )
+    assert r_noise.charged_ac_kwh == 0.0
+    assert r_noise.discharged_ac_kwh == 0.0
+
+    # Offline battery -> zero energy integrated
+    r_off = live.step(
+        now=t0 + timedelta(minutes=20),
+        battery_status=BatteryStatus(available=False, last_error="timeout"),
+        price_eur_kwh=0.25,
+        grid_power_w=300.0,
+        config=cfg,
+    )
+    assert r_off.dt_hours == 0.0
+    assert live.state.total_charged_kwh == 0.0
+    assert live.state.total_discharged_kwh == 0.0
+
+
+def test_switching_event_roundtrip_serialization() -> None:
+    """SwitchingEvent serializes cleanly for HA Store and dashboard tables."""
+    ts = datetime(2026, 12, 7, 17, 0, tzinfo=UTC)
+    ev = SwitchingEvent(
+        timestamp=ts,
+        from_action="hold",
+        to_action="discharge",
+        is_live=True,
+        command_mode="Auto",
+        command_power_w=0,
+        price_eur_kwh=0.4123,
+        soc_pct=88.5,
+        reason="High-price discharge window",
+        sent=True,
+    )
+    as_dict = ev.to_dict()
+    assert as_dict["mode"] == "live"
+    assert as_dict["sent"] is True
+
+    restored = SwitchingEvent.from_dict(as_dict)
+    assert restored == ev

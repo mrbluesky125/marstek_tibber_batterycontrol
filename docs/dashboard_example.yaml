@@ -1,54 +1,197 @@
-# Beispiel-Dashboard für Home Assistant (Lovelace)
-# Hinweis: Ersetze `<device_prefix>` ggf. durch dein tatsächliches Entity-Präfix,
-# z. B. `marstek_venus_e_3_0_zuhause`.
+# Home Assistant Dashboard für Marstek Venus E 3.0 × Tibber
+#
+# Anleitung:
+# 1. Ersetze `<device_prefix>` per Suchen & Ersetzen durch dein tatsächliches Entity-Präfix,
+#    z. B. `marstek_venus_e_3_0_zuhause` (zu finden unter Einstellungen -> Geräte -> Marstek Venus E 3.0).
+# 2. Alle Standard-Karten (Kacheln, Verlaufsgraphen, Schaltfenster-Tabelle, Schaltprotokoll)
+#    funktionieren sofort ohne Zusatz-Plugins.
+# 3. Für den Zukunfts-Graph (Preis + grüne Ladebalken + orange Entladebalken + SoC-Kurve)
+#    empfiehlt sich die kostenlose HACS-Frontend-Karte "apexcharts-card".
 
-title: Marstek × Tibber Steuerung
+title: Marstek × Tibber
 views:
-  - title: Übersicht & Simulation
-    path: marstek-tibber
-    icon: mdi:battery-sync
+  # ============================================================================
+  # TAB 1: LIVE-BETRIEB, ZUKUNFTSPLAN & SCHALTPROTOKOLL (HAUPTANSICHT)
+  # ============================================================================
+  - title: Live-Betrieb & Plan
+    path: marstek-live
+    icon: mdi:home-battery
     cards:
+      # 1) Steuerung & Live-Status
       - type: entities
-        title: Steuerung & Status
+        title: Live-Betrieb & Steuerung
+        show_header_toggle: false
         entities:
           - entity: switch.<device_prefix>_simulationsmodus_dry_run
           - entity: switch.<device_prefix>_steuerung_aktiv
+          - entity: binary_sensor.<device_prefix>_marstek_erreichbar
           - entity: sensor.<device_prefix>_geplante_aktion
+          - entity: sensor.<device_prefix>_marstek_betriebsmodus_live
+          - entity: sensor.<device_prefix>_marstek_akkustand_live
+          - entity: sensor.<device_prefix>_marstek_leistung_live
+          - entity: sensor.<device_prefix>_nachster_ladestart
+          - entity: sensor.<device_prefix>_nachster_entladestart
+          - entity: sensor.<device_prefix>_letzter_schaltzeitpunkt
+
+      # 2) Live-Ersparnis & Preis-Kennzahlen
+      - type: entities
+        title: Live-Ersparnis & Strompreise
+        entities:
+          - entity: sensor.<device_prefix>_tagesersparnis_live
+          - entity: sensor.<device_prefix>_gesamtersparnis_live
           - entity: sensor.<device_prefix>_aktueller_strompreis
+          - entity: sensor.<device_prefix>_speicher_einkaufspreis_live
           - entity: sensor.<device_prefix>_break_even_entladepreis
           - entity: sensor.<device_prefix>_tages_preisspanne
+          - entity: sensor.<device_prefix>_geladene_energie_live
+          - entity: sensor.<device_prefix>_entladene_energie_live
 
-      - type: entities
-        title: Simulation & Ersparnis (Digitaler Zwilling mit Shelly 3EM)
-        entities:
-          - entity: sensor.<device_prefix>_simulierter_akkustand_soc
-          - entity: sensor.<device_prefix>_simulierte_batterieleistung
-          - entity: sensor.<device_prefix>_simulierter_speicher_einkaufspreis
-          - entity: sensor.<device_prefix>_simulierte_tagesersparnis
-          - entity: sensor.<device_prefix>_simulierte_gesamtersparnis
-          - entity: sensor.<device_prefix>_simulierte_ladeenergie
-          - entity: sensor.<device_prefix>_simulierte_entladeenergie
-
-      - type: history-graph
-        title: Simulierter SoC & Strompreis (letzte 24h)
-        hours_to_show: 24
-        entities:
-          - entity: sensor.<device_prefix>_simulierter_akkustand_soc
-            name: Simulierter SoC (%)
-          - entity: sensor.<device_prefix>_aktueller_strompreis
+      # 3) ZUKUNFTS-GRAPH (36h Vorschau): Preis + Lade- & Entladefenster + geplanter SoC
+      # Voraussetzung: HACS Frontend -> "ApexCharts Card"
+      - type: custom:apexcharts-card
+        header:
+          show: true
+          title: Zukunftsplan (Preis, Lade-/Entladefenster & SoC)
+        graph_span: 36h
+        span:
+          start: hour
+        now:
+          show: true
+          label: Jetzt
+        apex_config:
+          chart:
+            height: 360
+          legend:
+            show: true
+            position: bottom
+        yaxis:
+          - id: price
+            decimals: 2
+            apex_config:
+              title:
+                text: "€/kWh"
+          - id: power
+            opposite: true
+            min: -2500
+            max: 2500
+            decimals: 0
+            apex_config:
+              title:
+                text: "Leistung (W)"
+          - id: soc
+            show: false
+            min: 0
+            max: 100
+        series:
+          - entity: sensor.<device_prefix>_geplante_aktion
             name: Tibber-Preis (€/kWh)
+            yaxis_id: price
+            type: line
+            curve: stepline
+            color: "#3b82f6"
+            stroke_width: 2
+            data_generator: |
+              return (entity.attributes.schedule || []).map((slot) => [
+                new Date(slot.starts_at).getTime(),
+                slot.price
+              ]);
+          - entity: sensor.<device_prefix>_geplante_aktion
+            name: Geplantes Laden (W)
+            yaxis_id: power
+            type: column
+            color: "#22c55e"
+            opacity: 0.7
+            data_generator: |
+              return (entity.attributes.schedule || []).map((slot) => [
+                new Date(slot.starts_at).getTime(),
+                slot.charge_power_w || 0
+              ]);
+          - entity: sensor.<device_prefix>_geplante_aktion
+            name: Geplantes Entladen (W)
+            yaxis_id: power
+            type: column
+            color: "#f97316"
+            opacity: 0.7
+            data_generator: |
+              return (entity.attributes.schedule || []).map((slot) => [
+                new Date(slot.starts_at).getTime(),
+                -(slot.discharge_power_w || 0)
+              ]);
+          - entity: sensor.<device_prefix>_geplante_aktion
+            name: Prognostizierter SoC (%)
+            yaxis_id: soc
+            type: area
+            color: "#a855f7"
+            opacity: 0.15
+            stroke_width: 2
+            data_generator: |
+              return (entity.attributes.schedule || []).map((slot) => [
+                new Date(slot.starts_at).getTime(),
+                slot.projected_soc
+              ]);
 
+      # 4) KOMMENDE SCHALTFENSTER (funktioniert sofort ohne Custom Cards!)
+      - type: markdown
+        title: Geplante Lade- & Entladefenster (Zukunft)
+        content: >
+          {% set windows = state_attr('sensor.<device_prefix>_geplante_aktion', 'planned_windows') or [] %}
+          {% if windows | length == 0 %}
+            *Aktuell kein lohnendes Lade- oder Entladefenster im bekannten Preis-Horizont (Spread unter Break-Even).*
+          {% else %}
+            | Aktion | Start | Ende | Ø-Preis | Ziel-SoC |
+            | :--- | :--- | :--- | ---: | ---: |
+            {% for w in windows %}
+            {% set icon = '⚡ Laden' if w.action == 'charge' else '🔋 Entladen' %}
+            | {{ icon }} | {{ as_timestamp(w.starts_at) | timestamp_custom('%d.%m. %H:%M') }} | {{ as_timestamp(w.ends_at) | timestamp_custom('%H:%M') }} | {{ '%.1f' | format(w.avg_price * 100) }} ct | {{ '%.0f' | format(w.target_soc) }} % |
+            {% endfor %}
+          {% endif %}
+
+      # 5) SCHALTPROTOKOLL: Wann wurde EIN- und AUS-geschaltet? (ohne Custom Cards!)
+      - type: markdown
+        title: Schaltprotokoll (Ein-/Ausschalt-Historie)
+        content: >
+          {% set events = state_attr('sensor.<device_prefix>_letzter_schaltzeitpunkt', 'history') or [] %}
+          {% if events | length == 0 %}
+            *Noch keine Schaltvorgänge protokolliert.*
+          {% else %}
+            | Zeit | Modus | Wechsel | Preis | SoC | Gesendet |
+            | :--- | :--- | :--- | ---: | ---: | :---: |
+            {% for ev in events[:15] %}
+            {% set badge = '🟢 LIVE' if ev.mode == 'live' else '🧪 SIM' %}
+            {% set sent_icon = '✅' if ev.sent else ('—' if ev.mode == 'simulation' else '⚠️') %}
+            | {{ as_timestamp(ev.timestamp) | timestamp_custom('%d.%m. %H:%M') }} | {{ badge }} | `{{ ev.from_action }}` → **`{{ ev.to_action }}`** | {{ ('%.1f ct' | format(ev.price_eur_kwh * 100)) if ev.price_eur_kwh is not none else '—' }} | {{ ('%.0f %%' | format(ev.soc_pct)) if ev.soc_pct is not none else '—' }} | {{ sent_icon }} |
+            {% endfor %}
+          {% endif %}
+
+      # 6) VERGANGENHEIT: Ein-/Aus-Zeitleiste (Laden / Entladen)
       - type: history-graph
-        title: Simulierte Batterieleistung & Tagesersparnis
+        title: Ein-/Aus-Zeitleiste (letzte 24h)
         hours_to_show: 24
         entities:
-          - entity: sensor.<device_prefix>_simulierte_batterieleistung
-            name: Simulierte Leistung (W)
-          - entity: sensor.<device_prefix>_simulierte_tagesersparnis
-            name: Tagesersparnis (€)
+          - entity: binary_sensor.<device_prefix>_ladevorgang_aktiv
+            name: Laden aktiv
+          - entity: binary_sensor.<device_prefix>_entladevorgang_aktiv
+            name: Entladen aktiv
+          - entity: binary_sensor.<device_prefix>_marstek_erreichbar
+            name: Marstek online
 
+      # 7) VERGANGENHEIT: Echter Akkustand, Leistung & Preis
+      - type: history-graph
+        title: Live-Verlauf SoC, Leistung & Ersparnis (24h)
+        hours_to_show: 24
+        entities:
+          - entity: sensor.<device_prefix>_marstek_akkustand_live
+            name: Marstek SoC (%)
+          - entity: sensor.<device_prefix>_marstek_leistung_live
+            name: Marstek Leistung (W)
+          - entity: sensor.<device_prefix>_aktueller_strompreis
+            name: Strompreis (€/kWh)
+          - entity: sensor.<device_prefix>_tagesersparnis_live
+            name: Tagesersparnis Live (€)
+
+      # 8) Parameter-Feintuning direkt im Dashboard
       - type: entities
-        title: Parameter (Live-Feintuning)
+        title: Parameter & Aktionen
         entities:
           - entity: number.<device_prefix>_minimaler_soc
           - entity: number.<device_prefix>_maximaler_soc
@@ -57,52 +200,42 @@ views:
           - entity: number.<device_prefix>_zyklenkosten
           - entity: number.<device_prefix>_wirkungsgrad_round_trip
           - entity: button.<device_prefix>_preise_plan_aktualisieren
+          - entity: button.<device_prefix>_live_statistik_zurucksetzen
+
+  # ============================================================================
+  # TAB 2: SIMULATION / DRY-RUN (DIGITALER ZWILLING)
+  # ============================================================================
+  - title: Simulation (Dry-Run)
+    path: marstek-simulation
+    icon: mdi:flask-outline
+    cards:
+      - type: entities
+        title: Digitaler Zwilling & Simulierte Ersparnis
+        entities:
+          - entity: switch.<device_prefix>_simulationsmodus_dry_run
+          - entity: sensor.<device_prefix>_simulierter_akkustand_soc
+          - entity: sensor.<device_prefix>_simulierte_batterieleistung
+          - entity: sensor.<device_prefix>_simulierter_speicher_einkaufspreis
+          - entity: sensor.<device_prefix>_simulierte_tagesersparnis
+          - entity: sensor.<device_prefix>_simulierte_gesamtersparnis
+          - entity: sensor.<device_prefix>_simulierte_ladeenergie
+          - entity: sensor.<device_prefix>_simulierte_entladeenergie
           - entity: button.<device_prefix>_simulation_zurucksetzen
 
-      # Optional: Voraussetzung ist die HACS-Frontend-Karte "apexcharts-card"
-      # Zeigt den kompletten vorausberechneten Preis-, Leistungs- und SoC-Fahrplan!
-      - type: custom:apexcharts-card
-        header:
-          show: true
-          title: Preis- & Lade-/Entlade-Fahrplan (Vorschau)
-        graph_span: 36h
-        span:
-          start: hour
-        now:
-          show: true
-          label: Jetzt
-        yaxis:
-          - id: price
-            decimals: 3
-            apex_config:
-              title:
-                text: "€/kWh"
-          - id: soc
-            opposite: true
-            min: 0
-            max: 100
-            decimals: 0
-            apex_config:
-              title:
-                text: "SoC %"
-        series:
-          - entity: sensor.<device_prefix>_geplante_aktion
-            name: Tibber-Preis
-            yaxis_id: price
-            type: line
-            curve: stepline
-            data_generator: |
-              return (entity.attributes.schedule || []).map((slot) => [
-                new Date(slot.starts_at).getTime(),
-                slot.price
-              ]);
-          - entity: sensor.<device_prefix>_geplante_aktion
-            name: Geplanter SoC
-            yaxis_id: soc
-            type: area
-            opacity: 0.25
-            data_generator: |
-              return (entity.attributes.schedule || []).map((slot) => [
-                new Date(slot.starts_at).getTime(),
-                slot.projected_soc
-              ]);
+      - type: history-graph
+        title: Simulierter SoC & Strompreis (24h)
+        hours_to_show: 24
+        entities:
+          - entity: sensor.<device_prefix>_simulierter_akkustand_soc
+            name: Simulierter SoC (%)
+          - entity: sensor.<device_prefix>_aktueller_strompreis
+            name: Tibber-Preis (€/kWh)
+
+      - type: history-graph
+        title: Simulierte Leistung & Tagesersparnis (24h)
+        hours_to_show: 24
+        entities:
+          - entity: sensor.<device_prefix>_simulierte_batterieleistung
+            name: Simulierte Leistung (W)
+          - entity: sensor.<device_prefix>_simulierte_tagesersparnis
+            name: Simulierte Tagesersparnis (€)

@@ -12,6 +12,7 @@ from .models import (
     ControllerConfig,
     OptimizationContext,
     OptimizationPlan,
+    PlannedWindow,
     PlanSlot,
     PriceSlot,
 )
@@ -145,6 +146,7 @@ class SpreadSlotStrategy:
         next_discharge = next(
             (s.starts_at for s in plan_slots if s.action == ControlAction.DISCHARGE), None
         )
+        windows = self._group_planned_windows(plan_slots)
 
         return OptimizationPlan(
             generated_at=now,
@@ -159,7 +161,49 @@ class SpreadSlotStrategy:
             next_discharge_start=next_discharge,
             expected_profit_eur=round(expected_profit, 4),
             slots=plan_slots,
+            windows=windows,
         )
+
+    @staticmethod
+    def _group_planned_windows(slots: list[PlanSlot]) -> list[PlannedWindow]:
+        """Group contiguous CHARGE or DISCHARGE slots into human-readable time blocks."""
+        windows: list[PlannedWindow] = []
+        active_group: list[PlanSlot] = []
+
+        def _flush() -> None:
+            if not active_group:
+                return
+            prices = [s.price_eur_kwh for s in active_group]
+            windows.append(
+                PlannedWindow(
+                    action=active_group[0].action,
+                    starts_at=active_group[0].starts_at,
+                    ends_at=active_group[-1].ends_at,
+                    avg_price_eur_kwh=sum(prices) / len(prices),
+                    min_price_eur_kwh=min(prices),
+                    max_price_eur_kwh=max(prices),
+                    target_soc_pct=active_group[-1].projected_soc_pct,
+                    slot_count=len(active_group),
+                )
+            )
+            active_group.clear()
+
+        for slot in slots:
+            if slot.action not in (ControlAction.CHARGE, ControlAction.DISCHARGE):
+                _flush()
+                continue
+            if (
+                active_group
+                and active_group[-1].action == slot.action
+                and active_group[-1].ends_at == slot.starts_at
+            ):
+                active_group.append(slot)
+            else:
+                _flush()
+                active_group.append(slot)
+
+        _flush()
+        return windows
 
     @staticmethod
     def _compute_break_even_price(

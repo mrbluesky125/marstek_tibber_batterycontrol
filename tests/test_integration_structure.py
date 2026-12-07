@@ -43,7 +43,7 @@ def test_translations_have_identical_keys_and_cover_all_entities() -> None:
     assert _flatten_keys(en) == _flatten_keys(de)
 
     # Extract all translation_key="..." string literals from platform files via AST
-    for platform in ("sensor", "switch", "number", "button"):
+    for platform in ("sensor", "binary_sensor", "switch", "number", "button"):
         source = (COMP / f"{platform}.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         found_keys: set[str] = set()
