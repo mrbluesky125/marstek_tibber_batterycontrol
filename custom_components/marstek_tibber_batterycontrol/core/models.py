@@ -78,6 +78,8 @@ class ControllerConfig:
     """Runtime configuration parameters for optimization and simulation."""
 
     capacity_kwh: float = 5.12
+    daily_consumption_kwh: float = 10.0
+    max_charge_cycles_per_day: int = 2
     min_soc_pct: float = 10.0
     max_soc_pct: float = 95.0
     max_charge_power_w: float = 2500.0
@@ -96,7 +98,9 @@ class ControllerConfig:
         max_soc = max(min_soc + 1.0, min(100.0, float(self.max_soc_pct)))
         efficiency = max(0.50, min(1.00, float(self.round_trip_efficiency)))
         return ControllerConfig(
-            capacity_kwh=max(0.5, float(self.capacity_kwh)),
+            capacity_kwh=max(0.5, min(100.0, float(self.capacity_kwh))),
+            daily_consumption_kwh=max(0.0, min(200.0, float(self.daily_consumption_kwh))),
+            max_charge_cycles_per_day=max(0, min(10, int(round(self.max_charge_cycles_per_day)))),
             min_soc_pct=min_soc,
             max_soc_pct=max_soc,
             max_charge_power_w=max(100.0, min(5000.0, float(self.max_charge_power_w))),
@@ -118,6 +122,8 @@ class OptimizationContext:
     pv_forecast_wh_by_slot: dict[datetime, float] | None = None
     load_forecast_w_by_slot: dict[datetime, float] | None = None
     current_grid_power_w: float | None = None
+    charge_cycles_used_today: int = 0
+    currently_charging: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,6 +257,7 @@ class OptimizationPlan:
     next_charge_start: datetime | None
     next_discharge_start: datetime | None
     expected_profit_eur: float = 0.0
+    planned_charge_cycles_today: int = 0
     slots: list[PlanSlot] = field(default_factory=list)
     windows: list[PlannedWindow] = field(default_factory=list)
 
@@ -283,6 +290,8 @@ class SavingsState:
     total_discharged_kwh: float = 0.0
     daily_cost_without_battery_eur: float = 0.0
     daily_cost_with_battery_eur: float = 0.0
+    daily_charge_cycles: int = 0
+    in_charge_cycle: bool = False
     last_updated: datetime | None = None
     last_reset_date: str | None = None
     initialized_from_price: bool = False
@@ -301,6 +310,8 @@ class SavingsState:
             "total_discharged_kwh": self.total_discharged_kwh,
             "daily_cost_without_battery_eur": self.daily_cost_without_battery_eur,
             "daily_cost_with_battery_eur": self.daily_cost_with_battery_eur,
+            "daily_charge_cycles": self.daily_charge_cycles,
+            "in_charge_cycle": self.in_charge_cycle,
             "last_updated": self.last_updated.isoformat() if self.last_updated else None,
             "last_reset_date": self.last_reset_date,
             "initialized_from_price": self.initialized_from_price,
@@ -329,6 +340,8 @@ class SavingsState:
                 data.get("daily_cost_without_battery_eur", 0.0)
             ),
             daily_cost_with_battery_eur=float(data.get("daily_cost_with_battery_eur", 0.0)),
+            daily_charge_cycles=int(data.get("daily_charge_cycles", 0)),
+            in_charge_cycle=bool(data.get("in_charge_cycle", False)),
             last_updated=last_updated,
             last_reset_date=data.get("last_reset_date"),
             initialized_from_price=bool(data.get("initialized_from_price", False)),

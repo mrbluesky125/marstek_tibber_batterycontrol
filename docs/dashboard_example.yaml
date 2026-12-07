@@ -45,6 +45,7 @@ views:
           - entity: sensor.<device_prefix>_tages_preisspanne
           - entity: sensor.<device_prefix>_geladene_energie_live
           - entity: sensor.<device_prefix>_entladene_energie_live
+          - entity: sensor.<device_prefix>_heutige_ladezyklen_live
 
       # 3) ZUKUNFTS-GRAPH (36h Vorschau): Preis + Lade- & Entladefenster + geplanter SoC
       # Voraussetzung: HACS Frontend -> "ApexCharts Card"
@@ -193,6 +194,9 @@ views:
       - type: entities
         title: Parameter & Aktionen
         entities:
+          - entity: number.<device_prefix>_batteriespeicher_grosse
+          - entity: number.<device_prefix>_durchschnittlicher_tagesverbrauch
+          - entity: number.<device_prefix>_max_ladezyklen_pro_tag
           - entity: number.<device_prefix>_minimaler_soc
           - entity: number.<device_prefix>_maximaler_soc
           - entity: number.<device_prefix>_max_ladeleistung
@@ -220,6 +224,7 @@ views:
           - entity: sensor.<device_prefix>_simulierte_gesamtersparnis
           - entity: sensor.<device_prefix>_simulierte_ladeenergie
           - entity: sensor.<device_prefix>_simulierte_entladeenergie
+          - entity: sensor.<device_prefix>_heutige_ladezyklen_simuliert
           - entity: button.<device_prefix>_simulation_zurucksetzen
 
       - type: history-graph

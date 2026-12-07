@@ -9,10 +9,12 @@ import pytest
 from custom_components.marstek_tibber_batterycontrol.core.models import (
     ControlAction,
     ControllerConfig,
+    OptimizationContext,
     PriceSlot,
 )
 from custom_components.marstek_tibber_batterycontrol.core.optimizer import (
     SpreadSlotStrategy,
+    estimate_hourly_load_w,
 )
 
 
@@ -241,3 +243,177 @@ def test_disabled_controller_returns_idle() -> None:
     )
     assert plan.current_action == ControlAction.IDLE
     assert plan.slots == []
+
+
+def test_hourly_load_profile_integrates_exactly_to_daily_consumption() -> None:
+    """The 24h household load profile must integrate to exactly daily_consumption_kwh."""
+    for daily_kwh in (4.0, 10.0, 22.5):
+        total_wh = sum(estimate_hourly_load_w(h, daily_kwh) for h in range(24))
+        assert total_wh == pytest.approx(daily_kwh * 1000.0, rel=1e-6)
+    # Evening peak (19:00) must be substantially higher than night base load (02:00)
+    assert estimate_hourly_load_w(19, 10.0) > estimate_hourly_load_w(2, 10.0) * 2.5
+
+
+def test_daily_consumption_and_battery_capacity_scale_charge_amount() -> None:
+    """Low daily consumption avoids overcharging; larger battery stores more when demand is high."""
+    start = datetime(2026, 12, 7, 0, 0, tzinfo=UTC)
+    # 00-04 cheap (0.12), 04-17 neutral (0.20), 17-22 expensive (0.45), 22-24 neutral (0.20)
+    hourly = [0.12] * 4 + [0.20] * 13 + [0.45] * 5 + [0.20] * 2
+    slots = _make_slots(start, hourly)
+    strategy = SpreadSlotStrategy()
+
+    # Very low household consumption (3 kWh/day): evening 5h uses only ~1.0 kWh -> don't fill 5.12 kWh to 95%
+    plan_low = strategy.plan(
+        now=start,
+        prices=slots,
+        current_soc_pct=10.0,
+        stored_energy_price_eur_kwh=0.30,
+        config=ControllerConfig(capacity_kwh=5.12, daily_consumption_kwh=3.0),
+    )
+    # High household consumption (18 kWh/day): evening 5h easily drains full 5.12 kWh battery
+    plan_high = strategy.plan(
+        now=start,
+        prices=slots,
+        current_soc_pct=10.0,
+        stored_energy_price_eur_kwh=0.30,
+        config=ControllerConfig(capacity_kwh=5.12, daily_consumption_kwh=18.0),
+    )
+    # Larger battery (10.24 kWh, 2x Venus E3) with high consumption & 2000 W discharge yields higher profit
+    plan_big_bat = strategy.plan(
+        now=start,
+        prices=slots,
+        current_soc_pct=10.0,
+        stored_energy_price_eur_kwh=0.30,
+        config=ControllerConfig(
+            capacity_kwh=10.24,
+            daily_consumption_kwh=25.0,
+            max_discharge_power_w=2000.0,
+        ),
+    )
+    plan_small_bat = strategy.plan(
+        now=start,
+        prices=slots,
+        current_soc_pct=10.0,
+        stored_energy_price_eur_kwh=0.30,
+        config=ControllerConfig(
+            capacity_kwh=2.56,
+            daily_consumption_kwh=25.0,
+            max_discharge_power_w=2000.0,
+        ),
+    )
+
+    peak_soc_low = max(s.projected_soc_pct for s in plan_low.slots)
+    peak_soc_high = max(s.projected_soc_pct for s in plan_high.slots)
+    assert peak_soc_low < peak_soc_high
+    assert peak_soc_low < 65.0
+    assert peak_soc_high >= 85.0
+    assert plan_big_bat.expected_profit_eur > plan_small_bat.expected_profit_eur * 2.0
+
+
+def test_max_two_charge_cycles_per_day_caps_three_profitable_valleys() -> None:
+    """Even with 3 deep profitable valleys in one day, optimizer enforces <= 2 charge cycles/day."""
+    start = datetime(2026, 12, 7, 0, 0, tzinfo=UTC)
+    # Three distinct profitable charge->discharge waves in a single 24h day:
+    # Wave 1: 00-02 (0.10) -> 04-07 (0.44)
+    # Wave 2: 08-10 (0.12) -> 12-15 (0.38)   <-- smallest spread of the three
+    # Wave 3: 16-18 (0.09) -> 20-23 (0.48)
+    hourly = (
+        [0.10] * 2
+        + [0.22] * 2
+        + [0.44] * 3
+        + [0.22] * 1
+        + [0.12] * 2
+        + [0.22] * 2
+        + [0.38] * 3
+        + [0.22] * 1
+        + [0.09] * 2
+        + [0.22] * 2
+        + [0.48] * 3
+        + [0.22] * 1
+    )
+    assert len(hourly) == 24
+    slots = _make_slots(start, hourly)
+
+    cfg_cap2 = ControllerConfig(
+        capacity_kwh=5.12,
+        daily_consumption_kwh=24.0,
+        max_discharge_power_w=1500.0,
+        max_charge_cycles_per_day=2,
+    )
+    cfg_cap3 = ControllerConfig(
+        capacity_kwh=5.12,
+        daily_consumption_kwh=24.0,
+        max_discharge_power_w=1500.0,
+        max_charge_cycles_per_day=3,
+    )
+
+    plan_cap2 = SpreadSlotStrategy().plan(
+        now=start,
+        prices=slots,
+        current_soc_pct=10.0,
+        stored_energy_price_eur_kwh=0.30,
+        config=cfg_cap2,
+    )
+    plan_cap3 = SpreadSlotStrategy().plan(
+        now=start,
+        prices=slots,
+        current_soc_pct=10.0,
+        stored_energy_price_eur_kwh=0.30,
+        config=cfg_cap3,
+    )
+
+    charge_windows_2 = [w for w in plan_cap2.windows if w.action == ControlAction.CHARGE]
+    charge_windows_3 = [w for w in plan_cap3.windows if w.action == ControlAction.CHARGE]
+
+    assert len(charge_windows_2) == 2
+    assert plan_cap2.planned_charge_cycles_today == 2
+    # With cap=3 all 3 valleys are exploited; with cap=2 the least profitable middle valley is skipped
+    assert len(charge_windows_3) == 3
+    assert all(w.starts_at.hour != 8 for w in charge_windows_2)
+
+
+def test_cycle_budget_already_exhausted_today_blocks_today_but_allows_tomorrow() -> None:
+    """Once 2 cycles were used today, no new charge starts today, while tomorrow resets to 0."""
+    # 16:00 today through 24:00 tomorrow (32 hours)
+    start = datetime(2026, 12, 7, 16, 0, tzinfo=UTC)
+    today_rest = [0.08] * 2 + [0.45] * 4 + [0.20] * 2  # 16-24 today (very profitable!)
+    tomorrow = [0.10] * 4 + [0.20] * 12 + [0.45] * 6 + [0.20] * 2
+    slots = _make_slots(start, today_rest + tomorrow)
+
+    cfg = ControllerConfig(
+        capacity_kwh=5.12,
+        daily_consumption_kwh=14.0,
+        max_charge_cycles_per_day=2,
+    )
+
+    # Case 1: 2 cycles already finished today (currently_charging=False) -> NO charging today!
+    plan_blocked = SpreadSlotStrategy().plan(
+        now=start,
+        prices=slots,
+        current_soc_pct=10.0,
+        stored_energy_price_eur_kwh=0.30,
+        config=cfg,
+        context=OptimizationContext(charge_cycles_used_today=2, currently_charging=False),
+    )
+    today_charges = [
+        s for s in plan_blocked.slots
+        if s.action == ControlAction.CHARGE and s.starts_at.date() == start.date()
+    ]
+    tomorrow_charges = [
+        s for s in plan_blocked.slots
+        if s.action == ControlAction.CHARGE and s.starts_at.date() > start.date()
+    ]
+    assert len(today_charges) == 0
+    assert len(tomorrow_charges) > 0
+
+    # Case 2: 2nd cycle is currently IN PROGRESS (currently_charging=True) -> allowed to finish!
+    plan_continue = SpreadSlotStrategy().plan(
+        now=start,
+        prices=slots,
+        current_soc_pct=30.0,
+        stored_energy_price_eur_kwh=0.30,
+        config=cfg,
+        context=OptimizationContext(charge_cycles_used_today=2, currently_charging=True),
+    )
+    assert plan_continue.current_action == ControlAction.CHARGE
+    assert plan_continue.planned_charge_cycles_today == 2

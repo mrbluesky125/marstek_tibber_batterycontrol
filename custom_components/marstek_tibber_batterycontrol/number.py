@@ -1,9 +1,10 @@
-"""Number entities for live tuning of SoC limits, power limits and economic parameters."""
+"""Number entities for live tuning of battery size, consumption, cycles, SoC, power & economics."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from homeassistant.components.number import (
     NumberDeviceClass,
@@ -12,12 +13,15 @@ from homeassistant.components.number import (
     NumberMode,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, UnitOfPower
+from homeassistant.const import PERCENTAGE, UnitOfEnergy, UnitOfPower
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
+    CONF_CAPACITY_KWH,
     CONF_CYCLE_COST_EUR_KWH,
+    CONF_DAILY_CONSUMPTION_KWH,
+    CONF_MAX_CHARGE_CYCLES_PER_DAY,
     CONF_MAX_CHARGE_POWER_W,
     CONF_MAX_DISCHARGE_POWER_W,
     CONF_MAX_SOC_PCT,
@@ -36,10 +40,47 @@ class MarstekTibberNumberDescription(NumberEntityDescription):
 
     option_key: str
     value_fn: Callable[[ControllerConfig], float]
-    to_option_fn: Callable[[float], float] = lambda v: v
+    to_option_fn: Callable[[float], Any] = lambda v: v
 
 
 NUMBER_DESCRIPTIONS: tuple[MarstekTibberNumberDescription, ...] = (
+    MarstekTibberNumberDescription(
+        key="capacity_kwh",
+        translation_key="capacity_kwh",
+        option_key=CONF_CAPACITY_KWH,
+        device_class=NumberDeviceClass.ENERGY_STORAGE,
+        native_min_value=1.0,
+        native_max_value=30.0,
+        native_step=0.01,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        mode=NumberMode.BOX,
+        icon="mdi:battery-check-outline",
+        value_fn=lambda cfg: cfg.capacity_kwh,
+    ),
+    MarstekTibberNumberDescription(
+        key="daily_consumption_kwh",
+        translation_key="daily_consumption_kwh",
+        option_key=CONF_DAILY_CONSUMPTION_KWH,
+        native_min_value=1.0,
+        native_max_value=60.0,
+        native_step=0.5,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        mode=NumberMode.BOX,
+        icon="mdi:home-lightning-bolt-outline",
+        value_fn=lambda cfg: cfg.daily_consumption_kwh,
+    ),
+    MarstekTibberNumberDescription(
+        key="max_charge_cycles_per_day",
+        translation_key="max_charge_cycles_per_day",
+        option_key=CONF_MAX_CHARGE_CYCLES_PER_DAY,
+        native_min_value=1.0,
+        native_max_value=5.0,
+        native_step=1.0,
+        mode=NumberMode.SLIDER,
+        icon="mdi:repeat",
+        value_fn=lambda cfg: float(cfg.max_charge_cycles_per_day),
+        to_option_fn=lambda v: int(round(v)),
+    ),
     MarstekTibberNumberDescription(
         key="min_soc",
         translation_key="min_soc",

@@ -123,12 +123,16 @@ class LiveMeteringTracker:
                 min_soc_pct=cfg.min_soc_pct,
                 round_trip_efficiency=cfg.round_trip_efficiency,
             )
+            self.tracker.update_charge_cycle_state(is_charging=True)
         elif measured_power_w < -_POWER_DEADBAND_W:
             discharged_ac_kwh = (abs(measured_power_w) / 1000.0) * dt_hours
             savings_delta_eur = self.tracker.record_discharge(
                 ac_discharged_kwh=discharged_ac_kwh,
                 price_eur_kwh=price_eur_kwh,
             )
+            self.tracker.update_charge_cycle_state(is_charging=False)
+        else:
+            self.tracker.update_charge_cycle_state(is_charging=False)
 
         # Reconstruct real house consumption from Shelly 3EM net grid power + battery flow:
         # grid_import = house_load + battery_charge - battery_discharge

@@ -42,7 +42,18 @@ class SavingsTracker:
             self.state.daily_discharged_kwh = 0.0
             self.state.daily_cost_without_battery_eur = 0.0
             self.state.daily_cost_with_battery_eur = 0.0
+            self.state.daily_charge_cycles = 0
+            self.state.in_charge_cycle = False
             self.state.last_reset_date = day_key
+
+    def update_charge_cycle_state(self, *, is_charging: bool) -> None:
+        """Track discrete daily charge cycle starts (non-charging -> charging transition)."""
+        if is_charging:
+            if not self.state.in_charge_cycle:
+                self.state.daily_charge_cycles += 1
+                self.state.in_charge_cycle = True
+        else:
+            self.state.in_charge_cycle = False
 
     def initialize_stored_price_if_needed(
         self, reference_price_eur_kwh: float | None, round_trip_efficiency: float

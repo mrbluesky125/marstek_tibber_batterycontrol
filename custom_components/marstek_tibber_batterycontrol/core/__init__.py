@@ -16,7 +16,12 @@ from .models import (
     SimulationStepResult,
     SwitchingEvent,
 )
-from .optimizer import OptimizationStrategy, SpreadSlotStrategy
+from .optimizer import (
+    HOURLY_LOAD_WEIGHTS,
+    OptimizationStrategy,
+    SpreadSlotStrategy,
+    estimate_hourly_load_w,
+)
 from .savings import SavingsTracker, split_efficiency
 from .simulator import BatterySimulator
 
@@ -27,6 +32,7 @@ __all__ = [
     "ControlAction",
     "ControllerConfig",
     "DischargeMode",
+    "HOURLY_LOAD_WEIGHTS",
     "LiveMeteringResult",
     "LiveMeteringTracker",
     "OptimizationContext",
@@ -40,5 +46,6 @@ __all__ = [
     "SimulationStepResult",
     "SpreadSlotStrategy",
     "SwitchingEvent",
+    "estimate_hourly_load_w",
     "split_efficiency",
 ]

@@ -133,3 +133,63 @@ def test_switching_event_roundtrip_serialization() -> None:
 
     restored = SwitchingEvent.from_dict(as_dict)
     assert restored == ev
+
+
+def test_live_metering_counts_discrete_daily_charge_cycles_and_resets_at_midnight() -> None:
+    """Two separate charging sessions count as 2 daily charge cycles and reset to 0 at midnight."""
+    cfg = ControllerConfig()
+    t0 = datetime(2026, 12, 7, 1, 0, tzinfo=UTC)
+    live = LiveMeteringTracker(
+        SavingsTracker(SavingsState(soc_pct=15.0, last_updated=t0, initialized_from_price=True))
+    )
+
+    # Cycle 1 (two consecutive charging steps = still 1 cycle)
+    live.step(
+        now=t0 + timedelta(minutes=10),
+        battery_status=BatteryStatus(available=True, soc=25.0, power_w=2000.0),
+        price_eur_kwh=0.14,
+        grid_power_w=2300.0,
+        config=cfg,
+    )
+    live.step(
+        now=t0 + timedelta(minutes=20),
+        battery_status=BatteryStatus(available=True, soc=35.0, power_w=2000.0),
+        price_eur_kwh=0.14,
+        grid_power_w=2300.0,
+        config=cfg,
+    )
+    assert live.state.daily_charge_cycles == 1
+    assert live.state.in_charge_cycle is True
+
+    # Pause / discharge ends cycle 1
+    live.step(
+        now=t0 + timedelta(minutes=30),
+        battery_status=BatteryStatus(available=True, soc=33.0, power_w=-500.0),
+        price_eur_kwh=0.38,
+        grid_power_w=100.0,
+        config=cfg,
+    )
+    assert live.state.daily_charge_cycles == 1
+    assert live.state.in_charge_cycle is False
+
+    # Cycle 2 starts later the same day
+    live.step(
+        now=t0 + timedelta(minutes=40),
+        battery_status=BatteryStatus(available=True, soc=45.0, power_w=2200.0),
+        price_eur_kwh=0.12,
+        grid_power_w=2500.0,
+        config=cfg,
+    )
+    assert live.state.daily_charge_cycles == 2
+    assert live.state.in_charge_cycle is True
+
+    # Midnight rollover resets daily_charge_cycles to 0
+    live.step(
+        now=datetime(2026, 12, 8, 0, 5, tzinfo=UTC),
+        battery_status=BatteryStatus(available=True, soc=45.0, power_w=0.0),
+        price_eur_kwh=0.20,
+        grid_power_w=250.0,
+        config=cfg,
+    )
+    assert live.state.daily_charge_cycles == 0
+    assert live.state.in_charge_cycle is False

@@ -10,6 +10,7 @@ from .models import (
     SavingsState,
     SimulationStepResult,
 )
+from .optimizer import estimate_hourly_load_w
 from .savings import SavingsTracker, split_efficiency
 
 # Cap single integration step to avoid huge jumps after long HA downtime
@@ -95,6 +96,8 @@ class BatterySimulator:
         # Effective house import demand (positive Watts). Exporting (grid_power_w <= 0) => 0 demand.
         if grid_power_w is not None:
             house_import_w = max(0.0, float(grid_power_w))
+        elif cfg.daily_consumption_kwh > 0.0:
+            house_import_w = estimate_hourly_load_w(now.hour, cfg.daily_consumption_kwh)
         else:
             house_import_w = cfg.assumed_discharge_load_w
         house_load_kwh = (house_import_w / 1000.0) * dt_hours
@@ -140,6 +143,10 @@ class BatterySimulator:
                 ac_discharged_kwh=discharged_ac_kwh,
                 price_eur_kwh=price_eur_kwh,
             )
+
+        self.tracker.update_charge_cycle_state(
+            is_charging=(action == ControlAction.CHARGE and charged_ac_kwh > 0.0)
+        )
 
         self.tracker.record_grid_comparison(
             house_load_kwh=house_load_kwh,

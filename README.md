@@ -11,9 +11,9 @@ Lokale, preisbasierte Eigensteuerung und Simulation für den **Marstek Venus E 3
 - **HACS-kompatible Home Assistant Custom Integration** mit grafischem Einrichtungs- & Options-Dialog (Deutsch & Englisch, kein YAML erforderlich).
 - **Tibber 15-Minuten- & Stundenpreise:** Ruft die Day-Ahead-Preise für heute und morgen direkt über die Tibber GraphQL API (`QUARTER_HOURLY`, automatischer Fallback auf `HOURLY`) inkl. schonendem Caching ab.
 - **Wirtschaftlicher & kausaler Optimierer (`SpreadSlotStrategy`):**
-  - Berechnet den optimalen 24–48h-Fahrplan per dynamischer Programmierung (1D-DP) unter Berücksichtigung von **Round-Trip-Wirkungsgrad** (Standard 80 %), **Batterie-Zyklenkosten** (Standard 0,04 €/kWh) und **Mindestmarge**.
-  - **Streng kausal:** Plant Entladungen nur mit tatsächlich verfügbarer Energie, erkennt mehrere lohnende Zyklen pro Tag (z. B. Nacht-Tief + Mittags-Tief) und nutzt negative Strompreise aus.
-  - Schützt bereits gespeicherte Energie davor, unter ihrem gewichteten Einkaufspreis entladen zu werden.
+  - Berechnet den optimalen 24–48h-Fahrplan per dynamischer Programmierung unter Berücksichtigung von **Batteriespeicher-Größe** (z. B. 5,12 kWh), **durchschnittlichem Tagesverbrauch** (umgerechnet in ein realistisches 24h-Haushalts-Lastprofil), **Round-Trip-Wirkungsgrad** (Standard 80 %), **Batterie-Zyklenkosten** (Standard 0,04 €/kWh) und **Mindestmarge**.
+  - **Harte Begrenzung auf maximal 2 Ladezyklen pro Tag (konfigurierbar 1–5):** Berücksichtigt bereits heute durchgeführte Ladezyklen, verhindert nervöses Hin- und Herschalten und wählt bei mehreren Preistälern automatisch die profitabelsten Ladeblöcke.
+  - **Streng kausal & bestandsschützend:** Plant Entladungen nur mit tatsächlich verfügbarer Energie, schützt bereits gespeicherte Energie unterhalb ihres gewichteten Einkaufspreises und nutzt negative Strompreise aus.
 - **Live-Betrieb mit echter Ersparnis-Messung (`LiveMeteringTracker`):**
   - Komplett getrennt von der Simulation: Sobald du den Simulationsmodus ausschaltest, schaltet die Planung sofort auf den **echten Marstek-SoC** und den **echten Live-Einstandspreis** um und rechnet den Fahrplan direkt neu aus.
   - Berechnet aus der real gemessenen Marstek-Leistung (`marstek_power`), dem Shelly 3EM (`echte Hauslast = Shelly − Marstek`) und dem Tibber-Preis deine **echte Live-Tagesersparnis** und **Live-Gesamtersparnis in €**.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "marstek_tibber_batterycontrol"
 NAME = "Marstek Tibber Battery Control"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 # Config & options keys
 CONF_TIBBER_TOKEN = "tibber_token"
@@ -15,6 +15,8 @@ CONF_MARSTEK_PORT = "marstek_port"
 CONF_GRID_POWER_ENTITY = "grid_power_entity"
 
 CONF_CAPACITY_KWH = "capacity_kwh"
+CONF_DAILY_CONSUMPTION_KWH = "daily_consumption_kwh"
+CONF_MAX_CHARGE_CYCLES_PER_DAY = "max_charge_cycles_per_day"
 CONF_MIN_SOC_PCT = "min_soc_pct"
 CONF_MAX_SOC_PCT = "max_soc_pct"
 CONF_MAX_CHARGE_POWER_W = "max_charge_power_w"
@@ -32,6 +34,8 @@ CONF_INITIAL_SIM_SOC_PCT = "initial_sim_soc_pct"
 # Defaults tuned for Marstek Venus E 3.0 (5.12 kWh AC battery)
 DEFAULT_MARSTEK_PORT = 30000
 DEFAULT_CAPACITY_KWH = 5.12
+DEFAULT_DAILY_CONSUMPTION_KWH = 10.0
+DEFAULT_MAX_CHARGE_CYCLES_PER_DAY = 2
 DEFAULT_MIN_SOC_PCT = 10.0
 DEFAULT_MAX_SOC_PCT = 95.0
 DEFAULT_MAX_CHARGE_POWER_W = 2500.0

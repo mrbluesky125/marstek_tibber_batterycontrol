@@ -36,12 +36,18 @@ class MarstekTibberSensorDescription(SensorEntityDescription):
 
 def _planned_action_attrs(data: CoordinatorData) -> dict[str, Any]:
     plan = data.plan
+    active_savings = data.sim_savings if data.config.simulation_mode else data.live_savings
     attrs: dict[str, Any] = {
         "reason": plan.current_reason,
         "operation_mode": "simulation" if data.config.simulation_mode else "live",
         "simulation_mode": data.config.simulation_mode,
         "controller_enabled": data.config.controller_enabled,
         "price_resolution": data.price_resolution,
+        "capacity_kwh": data.config.capacity_kwh,
+        "daily_consumption_kwh": data.config.daily_consumption_kwh,
+        "max_charge_cycles_per_day": data.config.max_charge_cycles_per_day,
+        "charge_cycles_used_today": active_savings.daily_charge_cycles,
+        "planned_charge_cycles_today": plan.planned_charge_cycles_today,
         "expected_profit_eur": plan.expected_profit_eur,
         "next_charge_start": (
             plan.next_charge_start.isoformat() if plan.next_charge_start else None
@@ -277,6 +283,18 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         icon="mdi:battery-arrow-down-outline",
         value_fn=lambda d: round(d.live_savings.total_discharged_kwh, 4),
     ),
+    MarstekTibberSensorDescription(
+        key="live_daily_charge_cycles",
+        translation_key="live_daily_charge_cycles",
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:repeat",
+        value_fn=lambda d: d.live_savings.daily_charge_cycles,
+        attrs_fn=lambda d: {
+            "max_charge_cycles_per_day": d.config.max_charge_cycles_per_day,
+            "in_charge_cycle": d.live_savings.in_charge_cycle,
+            "planned_charge_cycles_today": d.plan.planned_charge_cycles_today,
+        },
+    ),
     # --- Digital Twin Simulation (Dry-Run) ---
     MarstekTibberSensorDescription(
         key="simulated_soc",
@@ -346,6 +364,18 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         suggested_display_precision=3,
         icon="mdi:battery-arrow-down",
         value_fn=lambda d: round(d.sim_savings.total_discharged_kwh, 4),
+    ),
+    MarstekTibberSensorDescription(
+        key="simulated_daily_charge_cycles",
+        translation_key="simulated_daily_charge_cycles",
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:repeat-variant",
+        value_fn=lambda d: d.sim_savings.daily_charge_cycles,
+        attrs_fn=lambda d: {
+            "max_charge_cycles_per_day": d.config.max_charge_cycles_per_day,
+            "in_charge_cycle": d.sim_savings.in_charge_cycle,
+            "planned_charge_cycles_today": d.plan.planned_charge_cycles_today,
+        },
     ),
 )
 

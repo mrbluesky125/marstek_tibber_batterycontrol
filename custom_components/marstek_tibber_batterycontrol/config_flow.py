@@ -28,11 +28,13 @@ from .const import (
     CONF_ASSUMED_DISCHARGE_LOAD_W,
     CONF_CAPACITY_KWH,
     CONF_CYCLE_COST_EUR_KWH,
+    CONF_DAILY_CONSUMPTION_KWH,
     CONF_DISCHARGE_MODE,
     CONF_GRID_POWER_ENTITY,
     CONF_INITIAL_SIM_SOC_PCT,
     CONF_MARSTEK_HOST,
     CONF_MARSTEK_PORT,
+    CONF_MAX_CHARGE_CYCLES_PER_DAY,
     CONF_MAX_CHARGE_POWER_W,
     CONF_MAX_DISCHARGE_POWER_W,
     CONF_MAX_SOC_PCT,
@@ -47,9 +49,11 @@ from .const import (
     DEFAULT_ASSUMED_DISCHARGE_LOAD_W,
     DEFAULT_CAPACITY_KWH,
     DEFAULT_CYCLE_COST_EUR_KWH,
+    DEFAULT_DAILY_CONSUMPTION_KWH,
     DEFAULT_DISCHARGE_MODE,
     DEFAULT_INITIAL_SIM_SOC_PCT,
     DEFAULT_MARSTEK_PORT,
+    DEFAULT_MAX_CHARGE_CYCLES_PER_DAY,
     DEFAULT_MAX_CHARGE_POWER_W,
     DEFAULT_MAX_DISCHARGE_POWER_W,
     DEFAULT_MAX_SOC_PCT,
@@ -205,6 +209,8 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
             options={
                 CONF_SIMULATION_MODE: DEFAULT_SIMULATION_MODE,
                 CONF_CAPACITY_KWH: DEFAULT_CAPACITY_KWH,
+                CONF_DAILY_CONSUMPTION_KWH: DEFAULT_DAILY_CONSUMPTION_KWH,
+                CONF_MAX_CHARGE_CYCLES_PER_DAY: DEFAULT_MAX_CHARGE_CYCLES_PER_DAY,
                 CONF_MIN_SOC_PCT: DEFAULT_MIN_SOC_PCT,
                 CONF_MAX_SOC_PCT: DEFAULT_MAX_SOC_PCT,
                 CONF_MAX_CHARGE_POWER_W: DEFAULT_MAX_CHARGE_POWER_W,
@@ -247,6 +253,16 @@ class MarstekTibberOptionsFlow(OptionsFlow):
             merged[CONF_MARSTEK_PORT] = int(
                 merged.get(CONF_MARSTEK_PORT, DEFAULT_MARSTEK_PORT)
             )
+            merged[CONF_MAX_CHARGE_CYCLES_PER_DAY] = int(
+                round(
+                    float(
+                        merged.get(
+                            CONF_MAX_CHARGE_CYCLES_PER_DAY,
+                            DEFAULT_MAX_CHARGE_CYCLES_PER_DAY,
+                        )
+                    )
+                )
+            )
             merged[CONF_POLL_INTERVAL_SECONDS] = int(
                 merged.get(CONF_POLL_INTERVAL_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS)
             )
@@ -288,6 +304,31 @@ class MarstekTibberOptionsFlow(OptionsFlow):
                 ): NumberSelector(
                     NumberSelectorConfig(
                         min=1.0, max=30.0, step=0.01, unit_of_measurement="kWh", mode=NumberSelectorMode.BOX
+                    )
+                ),
+                vol.Required(
+                    CONF_DAILY_CONSUMPTION_KWH,
+                    default=float(
+                        self._current(
+                            CONF_DAILY_CONSUMPTION_KWH, DEFAULT_DAILY_CONSUMPTION_KWH
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=1.0, max=60.0, step=0.5, unit_of_measurement="kWh", mode=NumberSelectorMode.BOX
+                    )
+                ),
+                vol.Required(
+                    CONF_MAX_CHARGE_CYCLES_PER_DAY,
+                    default=int(
+                        self._current(
+                            CONF_MAX_CHARGE_CYCLES_PER_DAY,
+                            DEFAULT_MAX_CHARGE_CYCLES_PER_DAY,
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=1, max=5, step=1, mode=NumberSelectorMode.SLIDER
                     )
                 ),
                 vol.Required(

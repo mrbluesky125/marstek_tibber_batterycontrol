@@ -18,11 +18,43 @@ from .models import (
 )
 from .savings import split_efficiency
 
-# Small tie-breaking penalty (EUR) to prefer HOLD over zero-profit toggling.
-# Early-slot preference is strictly smaller so it only breaks ties among equally profitable slots.
-_SWITCH_TIE_BREAK_EUR = 1e-4
-_EARLY_SLOT_BONUS_EUR = 1e-7
-_SOC_STEP_PCT = 0.5
+# Scale-invariant per-kWh tie-breakers:
+# - _ENERGY_TIE_BREAK_EUR_KWH prevents zero-profit cycling regardless of slot count.
+# - _EARLY_SLOT_BONUS_EUR_KWH (strictly smaller even over 200 slots) prefers contiguous
+#   earlier execution within identical-price blocks without ever inducing unprofitable cycles.
+_ENERGY_TIE_BREAK_EUR_KWH = 1e-4
+_EARLY_SLOT_BONUS_EUR_KWH = 2e-7
+_SOC_STEP_PCT = 1.0
+
+# Typical German residential 24h load profile weights (hours 0..23), normalized to sum == 24.0
+_RAW_HOURLY_LOAD_WEIGHTS: tuple[float, ...] = (
+    # 00..05 night base load
+    0.50, 0.50, 0.50, 0.50, 0.50, 0.50,
+    # 06..09 morning peak
+    1.20, 1.20, 1.20, 1.20,
+    # 10..16 daytime
+    0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95,
+    # 17..21 evening peak
+    1.65, 1.65, 1.65, 1.65, 1.65,
+    # 22..23 late evening
+    0.90, 0.90,
+)
+_WEIGHT_SCALE = 24.0 / sum(_RAW_HOURLY_LOAD_WEIGHTS)
+HOURLY_LOAD_WEIGHTS: tuple[float, ...] = tuple(
+    w * _WEIGHT_SCALE for w in _RAW_HOURLY_LOAD_WEIGHTS
+)
+
+
+def estimate_hourly_load_w(hour: int, daily_consumption_kwh: float) -> float:
+    """Estimate realistic household power demand (W) for a given hour of day.
+
+    Integrating ``estimate_hourly_load_w(h, daily_kwh)`` over ``h = 0..23``
+    equals ``daily_consumption_kwh * 1000`` Wh exactly.
+    """
+    if daily_consumption_kwh <= 0.0:
+        return 0.0
+    avg_w = (daily_consumption_kwh * 1000.0) / 24.0
+    return avg_w * HOURLY_LOAD_WEIGHTS[hour % 24]
 
 
 class OptimizationStrategy(Protocol):
@@ -50,10 +82,13 @@ class SpreadSlotStrategy:
 
     Features:
     - Strictly causal: never schedules a discharge before enough energy is available.
+    - Respects battery capacity (``capacity_kwh``), realistic daily household consumption
+      (``daily_consumption_kwh`` via 24h load profile), and SoC limits.
+    - Hard limit on discrete charge cycles per calendar day (``max_charge_cycles_per_day``,
+      default 2) including cycles already started earlier today.
     - Accounts for round-trip efficiency, battery cycle wear cost, and minimum profit margin.
     - Preserves already-stored energy against discharging below its weighted purchase cost.
-    - Supports multiple profitable charge/discharge cycles per day (e.g. night dip + solar dip).
-    - Exploits negative electricity prices automatically when SoC headroom exists.
+    - Exploits negative electricity prices automatically when SoC headroom & cycle budget allow.
     """
 
     def __init__(self, soc_step_pct: float = _SOC_STEP_PCT) -> None:
@@ -74,7 +109,7 @@ class SpreadSlotStrategy:
         cfg = config.sanitized()
         sorted_prices = sorted(prices, key=lambda s: s.starts_at)
 
-        # Price statistics for today's calendar day (using the timezone of the prices / now)
+        # Price statistics for today's calendar day
         today_prices = [s for s in sorted_prices if s.starts_at.date() == now.date()]
         stat_pool = today_prices or sorted_prices
         cheapest_price = min((s.total for s in stat_pool), default=None)
@@ -99,6 +134,8 @@ class SpreadSlotStrategy:
             config=cfg,
         )
 
+        used_today = max(0, context.charge_cycles_used_today) if context else 0
+
         if not cfg.controller_enabled:
             return OptimizationPlan(
                 generated_at=now,
@@ -112,6 +149,7 @@ class SpreadSlotStrategy:
                 next_charge_start=None,
                 next_discharge_start=None,
                 expected_profit_eur=0.0,
+                planned_charge_cycles_today=used_today,
                 slots=[],
             )
 
@@ -128,6 +166,7 @@ class SpreadSlotStrategy:
                 next_charge_start=None,
                 next_discharge_start=None,
                 expected_profit_eur=0.0,
+                planned_charge_cycles_today=used_today,
                 slots=[],
             )
 
@@ -148,6 +187,27 @@ class SpreadSlotStrategy:
         )
         windows = self._group_planned_windows(plan_slots)
 
+        today_date = horizon[0].starts_at.date()
+        future_charge_windows_today = sum(
+            1
+            for w in windows
+            if w.action == ControlAction.CHARGE and w.starts_at.date() == today_date
+        )
+        currently_charging = bool(context.currently_charging) if context else False
+        # Avoid double-counting an already active charge block that continues into slot 0
+        continuation_overlap = (
+            1
+            if (
+                currently_charging
+                and used_today > 0
+                and plan_slots[0].action == ControlAction.CHARGE
+            )
+            else 0
+        )
+        total_cycles_today = used_today + max(
+            0, future_charge_windows_today - continuation_overlap
+        )
+
         return OptimizationPlan(
             generated_at=now,
             current_action=first.action,
@@ -160,6 +220,7 @@ class SpreadSlotStrategy:
             next_charge_start=next_charge,
             next_discharge_start=next_discharge,
             expected_profit_eur=round(expected_profit, 4),
+            planned_charge_cycles_today=total_cycles_today,
             slots=plan_slots,
             windows=windows,
         )
@@ -225,6 +286,79 @@ class SpreadSlotStrategy:
             )
         return None
 
+    @staticmethod
+    def _expected_slot_load_w(
+        slot: PriceSlot,
+        config: ControllerConfig,
+        context: OptimizationContext | None,
+    ) -> float:
+        """Determine expected household load (W) for a slot from forecast or daily consumption."""
+        if context and context.load_forecast_w_by_slot:
+            explicit = context.load_forecast_w_by_slot.get(slot.starts_at)
+            if explicit is not None:
+                return max(0.0, float(explicit))
+        if config.daily_consumption_kwh > 0.0:
+            return estimate_hourly_load_w(slot.starts_at.hour, config.daily_consumption_kwh)
+        return config.assumed_discharge_load_w
+
+    @staticmethod
+    def _best_charge_transitions(
+        target_v: list[float],
+        *,
+        num_states: int,
+        chg_steps: int,
+        c_step: float,
+    ) -> tuple[list[float], list[int]]:
+        """Compute best CHARGE target j in [offset+1, min(max, offset+chg_steps)] in O(N)."""
+        best_val = [float("-inf")] * num_states
+        best_j = [-1] * num_states
+        if chg_steps <= 0:
+            return best_val, best_j
+
+        dq: deque[tuple[int, float]] = deque()
+        for offset in range(num_states - 2, -1, -1):
+            j_add = offset + 1
+            f_add = target_v[j_add] - j_add * c_step
+            # Strictly '>' keeps larger j (fuller charge) on exact ties
+            while dq and f_add > dq[-1][1]:
+                dq.pop()
+            dq.append((j_add, f_add))
+            while dq and dq[0][0] > offset + chg_steps:
+                dq.popleft()
+            j_opt, f_opt = dq[0]
+            best_j[offset] = j_opt
+            best_val[offset] = f_opt + offset * c_step
+        return best_val, best_j
+
+    @staticmethod
+    def _best_discharge_transitions(
+        target_v: list[float],
+        *,
+        num_states: int,
+        dis_steps: int,
+        r_step: float,
+    ) -> tuple[list[float], list[int]]:
+        """Compute best DISCHARGE target j in [max(0, offset-dis_steps), offset-1] in O(N)."""
+        best_val = [float("-inf")] * num_states
+        best_j = [-1] * num_states
+        if dis_steps <= 0:
+            return best_val, best_j
+
+        dq: deque[tuple[int, float]] = deque()
+        for offset in range(1, num_states):
+            j_add = offset - 1
+            g_add = target_v[j_add] - j_add * r_step
+            # Strictly '>' keeps smaller j (fuller discharge) on exact ties
+            while dq and g_add > dq[-1][1]:
+                dq.pop()
+            dq.append((j_add, g_add))
+            while dq and dq[0][0] < offset - dis_steps:
+                dq.popleft()
+            j_opt, g_opt = dq[0]
+            best_j[offset] = j_opt
+            best_val[offset] = g_opt + offset * r_step
+        return best_val, best_j
+
     def _solve_dp(
         self,
         *,
@@ -234,69 +368,64 @@ class SpreadSlotStrategy:
         config: ControllerConfig,
         context: OptimizationContext | None,
     ) -> tuple[list[PlanSlot], float]:
-        """Solve the 1D finite-horizon battery scheduling problem via backward DP."""
+        """Solve the cycle-constrained finite-horizon DP via backward induction.
+
+        State at step t is (cycles_used_today, is_currently_charging, soc_offset) where:
+        - cycles_used_today in 0..M counts discrete charge blocks started on day(t)
+        - is_currently_charging in {0, 1} allows continuing an active charge block without
+          consuming an additional daily cycle
+        - daily counters reset cleanly to (0, 0) at midnight calendar-day boundaries.
+        """
         eta_chg, eta_dis = split_efficiency(config.round_trip_efficiency)
         step_pct = self._soc_step_pct
         step_bat_kwh = config.capacity_kwh * (step_pct / 100.0)
+        max_cycles = config.max_charge_cycles_per_day
 
         min_idx = int(round(config.min_soc_pct / step_pct))
         max_idx = int(round(config.max_soc_pct / step_pct))
         if max_idx <= min_idx:
             max_idx = min_idx + 1
 
-        # Clamp start SoC to allowable grid while preserving excess if SoC > max_soc
         clamped_start_soc = max(config.min_soc_pct, min(config.max_soc_pct, current_soc_pct))
-        start_idx = int(round(clamped_start_soc / step_pct))
-        start_idx = max(min_idx, min(max_idx, start_idx))
+        start_idx = max(min_idx, min(max_idx, int(round(clamped_start_soc / step_pct))))
 
         num_states = max_idx - min_idx + 1
         num_steps = len(horizon)
         discharge_penalty = config.cycle_cost_eur_kwh + config.min_profit_margin_eur_kwh
 
-        # Terminal value function V_T(idx):
-        # Energy already present at t=0 (up to start_idx) is valued at its weighted effective
-        # purchase cost so it will NEVER be discharged at a loss before horizon end.
-        # Newly charged energy above start_idx has 0 terminal value, so the battery only
-        # charges extra energy when a profitable later discharge exists (or price < 0).
-        if stored_energy_price_eur_kwh is not None:
-            keep_value_per_bat_kwh = max(0.0, eta_dis * stored_energy_price_eur_kwh)
-        else:
-            keep_value_per_bat_kwh = 0.0
-
-        v_next = [0.0] * num_states
-        for offset in range(num_states):
-            idx = min_idx + offset
-            kept_steps = max(0, min(idx, start_idx) - min_idx)
-            v_next[offset] = kept_steps * step_bat_kwh * keep_value_per_bat_kwh
-
-        # Policy table: action[t][offset] -> (ControlAction, next_offset)
-        policy: list[list[tuple[ControlAction, int]]] = [
-            [(ControlAction.HOLD, offset) for offset in range(num_states)]
-            for _ in range(num_steps)
+        # Terminal value preserves already-stored energy at its effective purchase cost
+        keep_value_per_bat_kwh = (
+            max(0.0, eta_dis * stored_energy_price_eur_kwh)
+            if stored_energy_price_eur_kwh is not None
+            else 0.0
+        )
+        base_terminal = [
+            max(0, min(min_idx + offset, start_idx) - min_idx)
+            * step_bat_kwh
+            * keep_value_per_bat_kwh
+            for offset in range(num_states)
         ]
 
-        # Precompute per-slot charge/discharge step sizes
+        # Value table v_next[c][chg][offset] for c in 0..max_cycles, chg in {0, 1}
+        v_next: list[list[list[float]]] = [
+            [list(base_terminal), list(base_terminal)] for _ in range(max_cycles + 1)
+        ]
+
+        # Policy table: policy[t][c][chg][offset] -> (action, next_c, next_chg, next_offset)
+        policy: list[list[list[list[tuple[ControlAction, int, int, int]]]]] = []
+
+        # Precompute per-slot step sizes & day boundary flags
         slot_charge_steps: list[int] = []
         slot_discharge_steps: list[int] = []
         slot_discharge_power_w: list[float] = []
+        same_day_next: list[bool] = []
 
-        for slot in horizon:
+        for idx, slot in enumerate(horizon):
             dt_h = slot.duration_hours or 0.25
-            # Max internal battery energy added by charging for dt_h
             max_chg_bat_kwh = (config.max_charge_power_w / 1000.0) * dt_h * eta_chg
             chg_steps = max(1, int(round(max_chg_bat_kwh / step_bat_kwh)))
 
-            # Expected house load during discharge (uses forecast if supplied, else config default)
-            forecast_load_w = (
-                context.load_forecast_w_by_slot.get(slot.starts_at)
-                if context and context.load_forecast_w_by_slot
-                else None
-            )
-            expected_load_w = (
-                forecast_load_w
-                if forecast_load_w is not None
-                else config.assumed_discharge_load_w
-            )
+            expected_load_w = self._expected_slot_load_w(slot, config, context)
             eff_dis_w = max(0.0, min(expected_load_w, config.max_discharge_power_w))
             max_dis_bat_kwh = (eff_dis_w / 1000.0) * dt_h / eta_dis
             dis_steps = int(round(max_dis_bat_kwh / step_bat_kwh)) if eff_dis_w > 0 else 0
@@ -306,100 +435,175 @@ class SpreadSlotStrategy:
             slot_charge_steps.append(chg_steps)
             slot_discharge_steps.append(dis_steps)
             slot_discharge_power_w.append(eff_dis_w)
+            same_day_next.append(
+                idx + 1 < num_steps
+                and horizon[idx + 1].starts_at.date() == slot.starts_at.date()
+            )
 
-        # Backward induction from t = N-1 down to 0.
-        # Using monotonic deques lets the battery charge/discharge any exact amount up to
-        # the per-slot power limit in O(num_states) per step, preventing discrete overcharging.
+        # Allocate policy storage in reverse order, then reverse once at the end
+        rev_policy: list[list[list[list[tuple[ControlAction, int, int, int]]]]] = []
+
         for t in range(num_steps - 1, -1, -1):
             price = horizon[t].total
             chg_steps = slot_charge_steps[t]
             dis_steps = slot_discharge_steps[t]
-            early_bonus = (num_steps - t) * _EARLY_SLOT_BONUS_EUR
-            v_curr = [0.0] * num_states
-            pol_t = policy[t]
+            early_eur_kwh = min(
+                _ENERGY_TIE_BREAK_EUR_KWH * 0.4,
+                (num_steps - t) * _EARLY_SLOT_BONUS_EUR_KWH,
+            )
+            same_day = same_day_next[t]
 
-            # Precompute best CHARGE target j in [offset + 1, min(max, offset + chg_steps)]
-            c_step = (step_bat_kwh / eta_chg) * price
-            best_chg_val = [float("-inf")] * num_states
-            best_chg_j = [-1] * num_states
-            if chg_steps > 0:
-                chg_dq: deque[tuple[int, float]] = deque()
-                for offset in range(num_states - 2, -1, -1):
-                    j_add = offset + 1
-                    f_add = v_next[j_add] - j_add * c_step
-                    # Strictly '>' keeps larger j (fuller charge) on exact ties
-                    while chg_dq and f_add > chg_dq[-1][1]:
-                        chg_dq.pop()
-                    chg_dq.append((j_add, f_add))
-                    while chg_dq and chg_dq[0][0] > offset + chg_steps:
-                        chg_dq.popleft()
-                    j_opt, f_opt = chg_dq[0]
-                    best_chg_j[offset] = j_opt
-                    best_chg_val[offset] = (
-                        f_opt + offset * c_step - _SWITCH_TIE_BREAK_EUR + early_bonus
+            c_step = (step_bat_kwh / eta_chg) * (
+                price + _ENERGY_TIE_BREAK_EUR_KWH - early_eur_kwh
+            )
+            r_step = (
+                step_bat_kwh
+                * eta_dis
+                * (price - discharge_penalty - _ENERGY_TIE_BREAK_EUR_KWH + early_eur_kwh)
+            )
+
+            # Precompute O(N) deque tables per distinct destination layer at t+1
+            if same_day:
+                dis_tables = [
+                    self._best_discharge_transitions(
+                        v_next[c][0],
+                        num_states=num_states,
+                        dis_steps=dis_steps,
+                        r_step=r_step,
                     )
-
-            # Precompute best DISCHARGE target j in [max(0, offset - dis_steps), offset - 1]
-            r_step = step_bat_kwh * eta_dis * (price - discharge_penalty)
-            best_dis_val = [float("-inf")] * num_states
-            best_dis_j = [-1] * num_states
-            if dis_steps > 0:
-                dis_dq: deque[tuple[int, float]] = deque()
-                for offset in range(1, num_states):
-                    j_add = offset - 1
-                    g_add = v_next[j_add] - j_add * r_step
-                    # Strictly '>' keeps smaller j (fuller discharge) on exact ties
-                    while dis_dq and g_add > dis_dq[-1][1]:
-                        dis_dq.pop()
-                    dis_dq.append((j_add, g_add))
-                    while dis_dq and dis_dq[0][0] < offset - dis_steps:
-                        dis_dq.popleft()
-                    j_opt, g_opt = dis_dq[0]
-                    best_dis_j[offset] = j_opt
-                    best_dis_val[offset] = (
-                        g_opt + offset * r_step - _SWITCH_TIE_BREAK_EUR + early_bonus
+                    for c in range(max_cycles + 1)
+                ]
+                chg_tables: list[tuple[list[float], list[int]] | None] = [None] * (
+                    max_cycles + 1
+                )
+                for c_dest in range(1, max_cycles + 1):
+                    chg_tables[c_dest] = self._best_charge_transitions(
+                        v_next[c_dest][1],
+                        num_states=num_states,
+                        chg_steps=chg_steps,
+                        c_step=c_step,
                     )
+            else:
+                reset_dis = self._best_discharge_transitions(
+                    v_next[0][0],
+                    num_states=num_states,
+                    dis_steps=dis_steps,
+                    r_step=r_step,
+                )
+                reset_chg = self._best_charge_transitions(
+                    v_next[0][0],
+                    num_states=num_states,
+                    chg_steps=chg_steps,
+                    c_step=c_step,
+                )
+                dis_tables = [reset_dis] * (max_cycles + 1)
+                chg_tables = [reset_chg] * (max_cycles + 1)
 
-            for offset in range(num_states):
-                best_val = v_next[offset]
-                best_action = ControlAction.HOLD
-                best_next = offset
+            v_curr: list[list[list[float]]] = []
+            pol_t: list[list[list[tuple[ControlAction, int, int, int]]]] = []
 
-                if best_chg_val[offset] > best_val:
-                    best_val = best_chg_val[offset]
-                    best_action = ControlAction.CHARGE
-                    best_next = best_chg_j[offset]
+            for c in range(max_cycles + 1):
+                nc_idle = c if same_day else 0
+                v_hold_layer = v_next[nc_idle][0]
+                dis_vals, dis_js = dis_tables[c]
 
-                if best_dis_val[offset] > best_val:
-                    best_val = best_dis_val[offset]
-                    best_action = ControlAction.DISCHARGE
-                    best_next = best_dis_j[offset]
+                c_vals: list[list[float]] = []
+                c_pol: list[list[tuple[ControlAction, int, int, int]]] = []
 
-                v_curr[offset] = best_val
-                pol_t[offset] = (best_action, best_next)
+                for chg in (0, 1):
+                    # Determine whether CHARGE is permitted from (c, chg) and which target cycle it uses
+                    if chg == 1 and c >= 1:
+                        can_charge = True
+                        target_c = c
+                    elif chg == 0 and c < max_cycles:
+                        can_charge = True
+                        target_c = c + 1
+                    else:
+                        can_charge = False
+                        target_c = -1
+
+                    chg_vals: list[float] | None = None
+                    chg_js: list[int] | None = None
+                    nc_chg = (target_c if same_day else 0) if can_charge else 0
+                    nchg_chg = 1 if same_day else 0
+                    if can_charge and chg_tables[target_c] is not None:
+                        chg_vals, chg_js = chg_tables[target_c]  # type: ignore[misc]
+
+                    row_v = [0.0] * num_states
+                    row_p: list[tuple[ControlAction, int, int, int]] = [
+                        (ControlAction.HOLD, nc_idle, 0, 0)
+                    ] * num_states
+
+                    for offset in range(num_states):
+                        best_val = v_hold_layer[offset]
+                        best_act = ControlAction.HOLD
+                        best_nc = nc_idle
+                        best_nchg = 0
+                        best_noff = offset
+
+                        if chg_vals is not None and chg_js is not None:
+                            vc = chg_vals[offset]
+                            if vc > best_val:
+                                best_val = vc
+                                best_act = ControlAction.CHARGE
+                                best_nc = nc_chg
+                                best_nchg = nchg_chg
+                                best_noff = chg_js[offset]
+
+                        vd = dis_vals[offset]
+                        if vd > best_val:
+                            best_val = vd
+                            best_act = ControlAction.DISCHARGE
+                            best_nc = nc_idle
+                            best_nchg = 0
+                            best_noff = dis_js[offset]
+
+                        row_v[offset] = best_val
+                        row_p[offset] = (best_act, best_nc, best_nchg, best_noff)
+
+                    c_vals.append(row_v)
+                    c_pol.append(row_p)
+
+                v_curr.append(c_vals)
+                pol_t.append(c_pol)
 
             v_next = v_curr
+            rev_policy.append(pol_t)
 
-        # Baseline value if we simply HOLD through the entire horizon
+        policy = list(reversed(rev_policy))
+
+        # Initial cycle state at t = 0
+        used_today = max(0, context.charge_cycles_used_today) if context else 0
+        start_c = min(max_cycles, used_today)
+        start_chg = (
+            1
+            if (context and context.currently_charging and start_c >= 1)
+            else 0
+        )
         start_offset = start_idx - min_idx
-        baseline_hold_val = max(0, start_idx - min_idx) * step_bat_kwh * keep_value_per_bat_kwh
-        expected_profit = max(0.0, v_next[start_offset] - baseline_hold_val)
+
+        baseline_hold_val = base_terminal[start_offset]
+        expected_profit = max(0.0, v_next[start_c][start_chg][start_offset] - baseline_hold_val)
 
         # Forward pass: reconstruct optimal schedule & projected SoC curve
         plan_slots: list[PlanSlot] = []
+        curr_c = start_c
+        curr_chg = start_chg
         curr_off = start_offset
+
         for t, slot in enumerate(horizon):
-            action, next_off = policy[t][curr_off]
+            action, next_c, next_chg, next_off = policy[t][curr_c][curr_chg][curr_off]
             dt_h = slot.duration_hours or 0.25
             projected_soc = (min_idx + next_off) * step_pct
             if action == ControlAction.CHARGE:
                 delta_bat_kwh = (next_off - curr_off) * step_bat_kwh
                 ac_w = min(config.max_charge_power_w, (delta_bat_kwh / eta_chg / dt_h) * 1000.0)
                 target_power = round(ac_w, 1)
+                cycle_num = curr_c if curr_chg == 1 else (curr_c + 1)
                 reason = (
-                    f"Negative price ({slot.total:.4f} EUR/kWh) – charging"
+                    f"Negative price ({slot.total:.4f} EUR/kWh) – cycle {cycle_num}/{max_cycles}"
                     if slot.total < 0
-                    else f"Low-price charge window ({slot.total:.4f} EUR/kWh)"
+                    else f"Low-price charge window ({slot.total:.4f} EUR/kWh) – cycle {cycle_num}/{max_cycles}"
                 )
             elif action == ControlAction.DISCHARGE:
                 delta_bat_kwh = (curr_off - next_off) * step_bat_kwh
@@ -408,7 +612,9 @@ class SpreadSlotStrategy:
                 reason = f"High-price discharge window ({slot.total:.4f} EUR/kWh)"
             else:
                 target_power = 0.0
-                if curr_off == num_states - 1 and slot.total < 0:
+                if curr_c >= max_cycles and curr_chg == 0 and curr_off < num_states - 1 and slot.total < 0:
+                    reason = f"Daily charge cycle limit reached ({max_cycles}/{max_cycles})"
+                elif curr_off == num_states - 1 and slot.total < 0:
                     reason = "Battery at max SoC"
                 elif curr_off == 0:
                     reason = "Holding at min SoC (waiting for profitable spread)"
@@ -426,9 +632,9 @@ class SpreadSlotStrategy:
                     reason=reason,
                 )
             )
-            curr_off = next_off
+            curr_c, curr_chg, curr_off = next_c, next_chg, next_off
 
-        # Handle edge case where actual SoC is already >= max_soc_pct or <= min_soc_pct
+        # Guard edge cases where actual SoC is already at boundary
         if plan_slots:
             first = plan_slots[0]
             if first.action == ControlAction.CHARGE and current_soc_pct >= config.max_soc_pct - 0.1:
@@ -455,7 +661,6 @@ class SpreadSlotStrategy:
                     reason="Battery already at min SoC",
                 )
 
-        # Ensure expected_profit is finite
         if not math.isfinite(expected_profit):
             expected_profit = 0.0
 

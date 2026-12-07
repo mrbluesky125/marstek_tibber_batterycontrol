@@ -19,11 +19,13 @@ from .const import (
     CONF_CAPACITY_KWH,
     CONF_CONTROLLER_ENABLED,
     CONF_CYCLE_COST_EUR_KWH,
+    CONF_DAILY_CONSUMPTION_KWH,
     CONF_DISCHARGE_MODE,
     CONF_GRID_POWER_ENTITY,
     CONF_INITIAL_SIM_SOC_PCT,
     CONF_MARSTEK_HOST,
     CONF_MARSTEK_PORT,
+    CONF_MAX_CHARGE_CYCLES_PER_DAY,
     CONF_MAX_CHARGE_POWER_W,
     CONF_MAX_DISCHARGE_POWER_W,
     CONF_MAX_SOC_PCT,
@@ -38,9 +40,11 @@ from .const import (
     DEFAULT_CAPACITY_KWH,
     DEFAULT_CONTROLLER_ENABLED,
     DEFAULT_CYCLE_COST_EUR_KWH,
+    DEFAULT_DAILY_CONSUMPTION_KWH,
     DEFAULT_DISCHARGE_MODE,
     DEFAULT_INITIAL_SIM_SOC_PCT,
     DEFAULT_MARSTEK_PORT,
+    DEFAULT_MAX_CHARGE_CYCLES_PER_DAY,
     DEFAULT_MAX_CHARGE_POWER_W,
     DEFAULT_MAX_DISCHARGE_POWER_W,
     DEFAULT_MAX_SOC_PCT,
@@ -185,6 +189,18 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         return ControllerConfig(
             capacity_kwh=float(self._get_setting(CONF_CAPACITY_KWH, DEFAULT_CAPACITY_KWH)),
+            daily_consumption_kwh=float(
+                self._get_setting(CONF_DAILY_CONSUMPTION_KWH, DEFAULT_DAILY_CONSUMPTION_KWH)
+            ),
+            max_charge_cycles_per_day=int(
+                round(
+                    float(
+                        self._get_setting(
+                            CONF_MAX_CHARGE_CYCLES_PER_DAY, DEFAULT_MAX_CHARGE_CYCLES_PER_DAY
+                        )
+                    )
+                )
+            ),
             min_soc_pct=float(self._get_setting(CONF_MIN_SOC_PCT, DEFAULT_MIN_SOC_PCT)),
             max_soc_pct=float(self._get_setting(CONF_MAX_SOC_PCT, DEFAULT_MAX_SOC_PCT)),
             max_charge_power_w=float(
@@ -450,7 +466,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         )
 
         # Update live metering FIRST in live mode so the optimizer sees the real live
-        # SoC and up-to-date live weighted stored-energy cost!
+        # SoC, up-to-date weighted stored-energy cost and today's completed live charge cycles!
         if is_live:
             self.live_metering.step(
                 now=now,
@@ -464,14 +480,23 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             else:
                 planning_soc = self.live_tracker.state.soc_pct
             stored_price_for_plan = self.live_tracker.state.avg_stored_price_eur_kwh
+            cycles_used_today = self.live_tracker.state.daily_charge_cycles
+            currently_charging = self.live_tracker.state.in_charge_cycle
         else:
+            self.sim_tracker.ensure_daily_reset(now)
             self.sim_tracker.initialize_stored_price_if_needed(
                 ref_price, cfg.round_trip_efficiency
             )
             planning_soc = self.sim_tracker.state.soc_pct
             stored_price_for_plan = self.sim_tracker.state.avg_stored_price_eur_kwh
+            cycles_used_today = self.sim_tracker.state.daily_charge_cycles
+            currently_charging = self.sim_tracker.state.in_charge_cycle
 
-        context = OptimizationContext(current_grid_power_w=grid_power_w)
+        context = OptimizationContext(
+            current_grid_power_w=grid_power_w,
+            charge_cycles_used_today=cycles_used_today,
+            currently_charging=currently_charging,
+        )
         plan = self.strategy.plan(
             now=now,
             prices=prices,
