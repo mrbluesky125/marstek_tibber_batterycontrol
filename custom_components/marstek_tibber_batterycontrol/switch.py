@@ -10,7 +10,12 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_CONTROLLER_ENABLED, CONF_SIMULATION_MODE, DOMAIN
+from .const import (
+    CONF_CONTROLLER_ENABLED,
+    CONF_SHELLY_EMULATOR_ENABLED,
+    CONF_SIMULATION_MODE,
+    DOMAIN,
+)
 from .coordinator import MarstekTibberCoordinator
 from .entity import MarstekTibberEntity
 
@@ -37,6 +42,15 @@ SWITCH_DESCRIPTIONS: tuple[MarstekTibberSwitchDescription, ...] = (
     ),
 )
 
+PULSE_SWITCH_DESCRIPTIONS: tuple[MarstekTibberSwitchDescription, ...] = (
+    MarstekTibberSwitchDescription(
+        key="shelly_udp_emulator",
+        translation_key="shelly_udp_emulator",
+        option_key=CONF_SHELLY_EMULATOR_ENABLED,
+        icon="mdi:broadcast",
+    ),
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -45,9 +59,12 @@ async def async_setup_entry(
 ) -> None:
     """Register switch entities for the config entry."""
     coordinator: MarstekTibberCoordinator = hass.data[DOMAIN][entry.entry_id]
+    descriptions: list[MarstekTibberSwitchDescription] = list(SWITCH_DESCRIPTIONS)
+    if coordinator.pulse_enabled:
+        descriptions.extend(PULSE_SWITCH_DESCRIPTIONS)
     async_add_entities(
         MarstekTibberSwitch(coordinator, description)
-        for description in SWITCH_DESCRIPTIONS
+        for description in descriptions
     )
 
 
@@ -68,6 +85,8 @@ class MarstekTibberSwitch(MarstekTibberEntity, SwitchEntity):
     @property
     def is_on(self) -> bool:
         """Return True if the option is currently enabled."""
+        if self.entity_description.option_key == CONF_SHELLY_EMULATOR_ENABLED:
+            return self.coordinator.shelly_emulator_enabled
         cfg = self.coordinator.runtime_config
         if self.entity_description.option_key == CONF_SIMULATION_MODE:
             return cfg.simulation_mode

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "marstek_tibber_batterycontrol"
 NAME = "Marstek Tibber Battery Control"
-VERSION = "0.4.0"
+VERSION = "1.0.0"
 
 # Config & options keys
 CONF_TIBBER_TOKEN = "tibber_token"
@@ -17,6 +17,9 @@ CONF_PULSE_HOST = "pulse_host"
 CONF_PULSE_API_TOKEN = "pulse_api_token"
 CONF_PULSE_PASSWORD = "pulse_password"
 CONF_PULSE_NODE_ID = "pulse_node_id"
+CONF_SHELLY_EMULATOR_ENABLED = "shelly_emulator_enabled"
+CONF_SHELLY_EMULATOR_PORTS = "shelly_emulator_ports"
+CONF_SHELLY_EMULATOR_POWER_OFFSET_W = "shelly_emulator_power_offset_w"
 
 CONF_CAPACITY_KWH = "capacity_kwh"
 CONF_DAILY_CONSUMPTION_KWH = "daily_consumption_kwh"
@@ -38,6 +41,9 @@ CONF_INITIAL_SIM_SOC_PCT = "initial_sim_soc_pct"
 # Defaults tuned for Marstek Venus E 3.0 (5.12 kWh AC battery)
 DEFAULT_MARSTEK_PORT = 30000
 DEFAULT_PULSE_NODE_ID = 1
+DEFAULT_SHELLY_EMULATOR_ENABLED = False
+DEFAULT_SHELLY_EMULATOR_PORTS = "1010,2220"
+DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W = 0.0
 DEFAULT_CAPACITY_KWH = 5.12
 DEFAULT_DAILY_CONSUMPTION_KWH = 10.0
 DEFAULT_MAX_CHARGE_CYCLES_PER_DAY = 2
@@ -70,6 +76,10 @@ PULSE_HTTP_TIMEOUT_SECONDS = 8.0
 PULSE_METRICS_INTERVAL_SECONDS = 900.0
 PULSE_NODES_INTERVAL_SECONDS = 120.0
 PULSE_MAX_READ_RETRIES = 3
+
+# Virtual Shelly Pro 3EM UDP Emulator (fed from Tibber Pulse Local)
+SHELLY_EMULATOR_LIVE_CACHE_SECONDS = 1.5
+SHELLY_EMULATOR_STALE_LIMIT_SECONDS = 15.0
 
 # Marstek UDP Open API defaults
 MARSTEK_UDP_TIMEOUT_SECONDS = 4.0

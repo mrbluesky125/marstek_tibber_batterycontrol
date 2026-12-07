@@ -553,3 +553,55 @@ def test_client_classic_fw_basic_auth_fallback_and_errors() -> None:
             await not_found_client.async_test_connection()
 
     asyncio.run(_run())
+
+
+def test_client_fast_live_reading_cache_and_stale_fallback() -> None:
+    """Verify fast live cache avoids hammering the bridge and falls back cleanly on transient errors."""
+    import asyncio
+
+    async def _run() -> None:
+        frame1 = _build_sml_frame(
+            [_sml_list_entry(OBIS_POWER_TOTAL_SIGNED, _sml_int(900, 4), unit=27, scaler=0)]
+        )
+        frame2 = _build_sml_frame(
+            [_sml_list_entry(OBIS_POWER_TOTAL_SIGNED, _sml_int(-450, 4), unit=27, scaler=0)]
+        )
+        session = _FakeHttpSession(
+            {
+                "http://192.168.1.77/test.json": _FakeResponse(404, b""),
+                "http://192.168.1.77/data.json?node_id=1": [
+                    _FakeResponse(200, frame1),
+                    _FakeResponse(500, b"transient glitch"),
+                    _FakeResponse(200, frame2),
+                ],
+            }
+        )
+        client = TibberPulseLocalClient(
+            host="192.168.1.77",
+            session=session,
+            password="pw",
+            retry_delay_s=0.0,
+        )
+
+        # First call fetches from bridge
+        s1 = await client.async_get_live_reading(max_age_s=10.0, stale_fallback_s=15.0)
+        assert s1.available is True
+        assert s1.total_power_w == pytest.approx(900.0)
+        calls_after_first = len(session.calls)
+
+        # Second call within max_age_s returns cached reading without touching HTTP
+        s2 = await client.async_get_live_reading(max_age_s=10.0, stale_fallback_s=15.0)
+        assert s2.total_power_w == pytest.approx(900.0)
+        assert len(session.calls) == calls_after_first
+
+        # Force refresh -> HTTP 500 glitch -> still returns recent cached value within stale_fallback_s
+        s3 = await client.async_get_live_reading(max_age_s=0.0, stale_fallback_s=15.0)
+        assert s3.available is True
+        assert s3.total_power_w == pytest.approx(900.0)
+
+        # Next refresh succeeds with new export power (-450 W)
+        s4 = await client.async_get_live_reading(max_age_s=0.0, stale_fallback_s=15.0)
+        assert s4.available is True
+        assert s4.total_power_w == pytest.approx(-450.0)
+
+    asyncio.run(_run())

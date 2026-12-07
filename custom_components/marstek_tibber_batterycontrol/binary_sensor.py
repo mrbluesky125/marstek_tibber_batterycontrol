@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
@@ -11,6 +12,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -25,6 +27,34 @@ class MarstekTibberBinarySensorDescription(BinarySensorEntityDescription):
     """Describes a binary sensor backed by MarstekTibberCoordinator."""
 
     is_on_fn: Callable[[CoordinatorData], bool]
+    attrs_fn: Callable[[CoordinatorData], dict[str, Any]] | None = None
+
+
+def _shelly_emulator_attrs(data: CoordinatorData) -> dict[str, Any]:
+    s = data.shelly_emulator_status
+    return {
+        "enabled": s.enabled,
+        "device_id": s.device_id,
+        "mac_address": s.mac_address,
+        "bound_ports": list(s.bound_ports),
+        "power_offset_w": s.power_offset_w,
+        "requests_served": s.requests_served,
+        "last_client_ip": s.last_client_ip,
+        "last_client_port": s.last_client_port,
+        "last_request_at": s.last_request_at.isoformat() if s.last_request_at else None,
+        "last_sent_total_power_w": s.last_sent_total_power_w,
+        "last_sent_phases_w": (
+            {
+                "l1": s.last_sent_phases_w[0],
+                "l2": s.last_sent_phases_w[1],
+                "l3": s.last_sent_phases_w[2],
+            }
+            if s.last_sent_phases_w is not None
+            else None
+        ),
+        "mdns_registered": s.mdns_registered,
+        "last_error": s.last_error,
+    }
 
 
 BINARY_SENSOR_DESCRIPTIONS: tuple[MarstekTibberBinarySensorDescription, ...] = (
@@ -58,6 +88,15 @@ PULSE_BINARY_SENSOR_DESCRIPTIONS: tuple[MarstekTibberBinarySensorDescription, ..
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
         icon="mdi:lan-connect",
         is_on_fn=lambda d: d.pulse_status.available,
+    ),
+    MarstekTibberBinarySensorDescription(
+        key="shelly_emulator_active",
+        translation_key="shelly_emulator_active",
+        device_class=BinarySensorDeviceClass.RUNNING,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        icon="mdi:broadcast",
+        is_on_fn=lambda d: d.shelly_emulator_status.running,
+        attrs_fn=_shelly_emulator_attrs,
     ),
 )
 
@@ -100,3 +139,10 @@ class MarstekTibberBinarySensor(MarstekTibberEntity, BinarySensorEntity):
         if self.coordinator.data is None:
             return None
         return self.entity_description.is_on_fn(self.coordinator.data)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return optional diagnostic attributes."""
+        if self.coordinator.data is None or self.entity_description.attrs_fn is None:
+            return None
+        return self.entity_description.attrs_fn(self.coordinator.data)

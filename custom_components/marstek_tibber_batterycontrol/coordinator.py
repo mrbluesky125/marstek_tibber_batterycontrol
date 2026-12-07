@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import socket
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -37,6 +39,9 @@ from .const import (
     CONF_PULSE_NODE_ID,
     CONF_PULSE_PASSWORD,
     CONF_ROUND_TRIP_EFFICIENCY,
+    CONF_SHELLY_EMULATOR_ENABLED,
+    CONF_SHELLY_EMULATOR_PORTS,
+    CONF_SHELLY_EMULATOR_POWER_OFFSET_W,
     CONF_SIMULATION_MODE,
     CONF_TIBBER_HOME_ID,
     CONF_TIBBER_TOKEN,
@@ -57,6 +62,9 @@ from .const import (
     DEFAULT_POLL_INTERVAL_SECONDS,
     DEFAULT_PULSE_NODE_ID,
     DEFAULT_ROUND_TRIP_EFFICIENCY,
+    DEFAULT_SHELLY_EMULATOR_ENABLED,
+    DEFAULT_SHELLY_EMULATOR_PORTS,
+    DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
     DEFAULT_SIMULATION_MODE,
     DOMAIN,
     MAX_SWITCH_HISTORY,
@@ -75,6 +83,7 @@ from .core.models import (
     PriceSlot,
     PulseLocalStatus,
     SavingsState,
+    ShellyEmulatorStatus,
     SwitchingEvent,
 )
 from .core.optimizer import OptimizationStrategy, SpreadSlotStrategy
@@ -83,6 +92,11 @@ from .core.simulator import BatterySimulator
 from .drivers.base import BatteryDriver, BatteryDriverError
 from .drivers.marstek_udp import MarstekUdpDriver
 from .providers.base import PriceProvider, PriceProviderError
+from .providers.shelly_udp_emulator import (
+    ShellyPro3EmUdpEmulator,
+    create_pulse_backed_shelly_emulator,
+    parse_udp_ports,
+)
 from .providers.tibber import AsyncHttpSession, TibberGraphQLProvider
 from .providers.tibber_pulse_local import TibberPulseLocalClient, normalize_pulse_host
 
@@ -100,6 +114,9 @@ class CoordinatorData:
     live_savings: SavingsState
     config: ControllerConfig
     pulse_status: PulseLocalStatus = field(default_factory=PulseLocalStatus)
+    shelly_emulator_status: ShellyEmulatorStatus = field(
+        default_factory=ShellyEmulatorStatus
+    )
     prices: list[PriceSlot] = field(default_factory=list)
     grid_power_w: float | None = None
     grid_power_source: str = "none"
@@ -115,7 +132,7 @@ class CoordinatorData:
 
 
 class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
-    """Coordinates price fetching, local smart meter & battery telemetry, optimization, live metering and dry-run simulation."""
+    """Coordinates price fetching, local smart meter & battery telemetry, Shelly UDP emulation, optimization, live metering and dry-run simulation."""
 
     def __init__(
         self,
@@ -127,6 +144,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         price_provider: PriceProvider | None = None,
         battery_driver: BatteryDriver | None = None,
         pulse_client: TibberPulseLocalClient | None = None,
+        shelly_emulator: ShellyPro3EmUdpEmulator | None = None,
     ) -> None:
         """Initialize the coordinator."""
         self.entry = entry
@@ -152,6 +170,17 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._pulse_node_id = max(
             1, int(self._get_setting(CONF_PULSE_NODE_ID, DEFAULT_PULSE_NODE_ID))
         )
+        try:
+            self._shelly_emulator_ports = parse_udp_ports(
+                str(
+                    self._get_setting(
+                        CONF_SHELLY_EMULATOR_PORTS, DEFAULT_SHELLY_EMULATOR_PORTS
+                    )
+                    or DEFAULT_SHELLY_EMULATOR_PORTS
+                )
+            )
+        except ValueError:
+            self._shelly_emulator_ports = parse_udp_ports(DEFAULT_SHELLY_EMULATOR_PORTS)
 
         self.price_provider: PriceProvider = (
             price_provider
@@ -177,6 +206,25 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 node_id=self._pulse_node_id,
             )
         )
+        self.shelly_emulator: ShellyPro3EmUdpEmulator = (
+            shelly_emulator
+            if shelly_emulator is not None
+            else create_pulse_backed_shelly_emulator(
+                pulse_client=self.pulse_client,
+                ports=self._shelly_emulator_ports,
+                device_seed=f"{entry.entry_id}:{self._pulse_host}:{self._pulse_node_id}",
+                power_offset_w=float(
+                    self._get_setting(
+                        CONF_SHELLY_EMULATOR_POWER_OFFSET_W,
+                        DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
+                    )
+                ),
+            )
+        )
+        self._emulator_lock = asyncio.Lock()
+        self._mdns_service_info: Any = None
+        self._mdns_zeroconf: Any = None
+
         self.strategy: OptimizationStrategy = (
             strategy if strategy is not None else SpreadSlotStrategy()
         )
@@ -206,6 +254,15 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
     def pulse_enabled(self) -> bool:
         """Return True when a local Tibber Pulse Bridge is configured."""
         return self.pulse_client.configured
+
+    @property
+    def shelly_emulator_enabled(self) -> bool:
+        """Return True when the virtual Shelly Pro 3EM UDP emulator option is enabled."""
+        return bool(
+            self._get_setting(
+                CONF_SHELLY_EMULATOR_ENABLED, DEFAULT_SHELLY_EMULATOR_ENABLED
+            )
+        )
 
     def _get_setting(self, key: str, default: Any) -> Any:
         """Read a setting from entry.options with fallback to entry.data and default."""
@@ -290,7 +347,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 self.sim_tracker.state.last_power_w = 0.0
 
     def needs_reload_for_options(self, entry: ConfigEntry) -> bool:
-        """Return True if transport/polling/Pulse parameters changed and require a full reload."""
+        """Return True if transport/polling/Pulse/UDP-port parameters changed and require a full reload."""
         new_host = str(
             entry.options.get(CONF_MARSTEK_HOST, entry.data.get(CONF_MARSTEK_HOST, "")) or ""
         ).strip()
@@ -332,6 +389,18 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 )
             ),
         )
+        raw_shelly_ports = str(
+            entry.options.get(
+                CONF_SHELLY_EMULATOR_PORTS,
+                entry.data.get(CONF_SHELLY_EMULATOR_PORTS, DEFAULT_SHELLY_EMULATOR_PORTS),
+            )
+            or DEFAULT_SHELLY_EMULATOR_PORTS
+        )
+        try:
+            new_shelly_ports = parse_udp_ports(raw_shelly_ports)
+        except ValueError:
+            new_shelly_ports = self._shelly_emulator_ports
+
         return (
             new_host != self._host
             or new_port != self._port
@@ -340,7 +409,95 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             or new_pulse_token != self._pulse_api_token
             or new_pulse_password != self._pulse_password
             or new_pulse_node_id != self._pulse_node_id
+            or new_shelly_ports != self._shelly_emulator_ports
         )
+
+    async def _async_register_shelly_mdns(self) -> None:
+        """Best-effort mDNS _shelly._tcp.local. advertisement via Home Assistant zeroconf."""
+        if self._mdns_service_info is not None:
+            return
+        try:
+            from homeassistant.components.network import async_get_source_ip
+            from homeassistant.components.zeroconf import async_get_async_instance
+            from zeroconf.asyncio import AsyncServiceInfo
+
+            source_ip = await async_get_source_ip(self.hass)
+            if not source_ip:
+                return
+            aiozc = await async_get_async_instance(self.hass)
+            device_id = self.shelly_emulator.device_id
+            info = AsyncServiceInfo(
+                "_shelly._tcp.local.",
+                f"{device_id}._shelly._tcp.local.",
+                addresses=[socket.inet_aton(source_ip)],
+                port=80,
+                properties={
+                    b"gen": b"2",
+                    b"app": b"Pro3EM",
+                    b"id": device_id.encode("utf-8"),
+                    b"ver": b"1.1.0",
+                },
+                server=f"{device_id}.local.",
+            )
+            await aiozc.async_register_service(info, allow_name_change=True)
+            self._mdns_zeroconf = aiozc
+            self._mdns_service_info = info
+            self.shelly_emulator.set_mdns_registered(True)
+            _LOGGER.info(
+                "Advertised virtual Shelly Pro 3EM via mDNS (%s @ %s)",
+                device_id,
+                source_ip,
+            )
+        except Exception as err:
+            self.shelly_emulator.set_mdns_registered(False)
+            _LOGGER.debug("Optional Shelly mDNS registration skipped: %s", err)
+
+    async def _async_unregister_shelly_mdns(self) -> None:
+        """Unregister optional mDNS service cleanly."""
+        if self._mdns_service_info is None or self._mdns_zeroconf is None:
+            self.shelly_emulator.set_mdns_registered(False)
+            return
+        try:
+            await self._mdns_zeroconf.async_unregister_service(self._mdns_service_info)
+        except Exception as err:
+            _LOGGER.debug("Optional Shelly mDNS unregistration warning: %s", err)
+        finally:
+            self._mdns_service_info = None
+            self._mdns_zeroconf = None
+            self.shelly_emulator.set_mdns_registered(False)
+
+    async def async_sync_shelly_emulator(self) -> None:
+        """Start, update, or stop the Shelly Pro 3EM UDP emulator to match current options."""
+        async with self._emulator_lock:
+            offset_w = float(
+                self._get_setting(
+                    CONF_SHELLY_EMULATOR_POWER_OFFSET_W,
+                    DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
+                )
+            )
+            self.shelly_emulator.set_power_offset_w(offset_w)
+
+            should_run = self.pulse_enabled and self.shelly_emulator_enabled
+            if should_run and not self.shelly_emulator.running:
+                try:
+                    await self.shelly_emulator.start()
+                    await self._async_register_shelly_mdns()
+                except OSError as err:
+                    _LOGGER.error(
+                        "Failed to start Shelly Pro 3EM UDP emulator on ports %s: %s",
+                        self._shelly_emulator_ports,
+                        err,
+                    )
+            elif not should_run and self.shelly_emulator.running:
+                await self._async_unregister_shelly_mdns()
+                await self.shelly_emulator.stop()
+
+    async def async_stop_shelly_emulator(self) -> None:
+        """Unconditionally stop the Shelly Pro 3EM UDP emulator and release UDP sockets."""
+        async with self._emulator_lock:
+            await self._async_unregister_shelly_mdns()
+            if self.shelly_emulator.running:
+                await self.shelly_emulator.stop()
 
     async def async_initialize(self) -> None:
         """Restore persisted simulation, live savings and switching history from HA storage."""
@@ -398,6 +555,8 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         new_options[key] = value
         self.hass.config_entries.async_update_entry(self.entry, options=new_options)
         self.reload_runtime_config()
+        if key in (CONF_SHELLY_EMULATOR_ENABLED, CONF_SHELLY_EMULATOR_POWER_OFFSET_W):
+            await self.async_sync_shelly_emulator()
         await self.async_request_refresh()
 
     async def async_force_refresh_prices(self) -> None:
@@ -593,7 +752,14 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             )
 
         last_command: BatteryCommand | None = None
-        last_error: str | None = battery_status.last_error or pulse_status.last_error
+        shelly_emulator_status = self.shelly_emulator.get_status(
+            enabled=self.pulse_enabled and self.shelly_emulator_enabled
+        )
+        last_error: str | None = (
+            battery_status.last_error
+            or pulse_status.last_error
+            or shelly_emulator_status.last_error
+        )
         try:
             last_command = await self.battery_driver.async_apply_action(
                 action=plan.current_action,
@@ -624,6 +790,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             live_savings=self.live_tracker.state,
             config=cfg,
             pulse_status=pulse_status,
+            shelly_emulator_status=shelly_emulator_status,
             prices=prices,
             grid_power_w=grid_power_w,
             grid_power_source=grid_power_source,

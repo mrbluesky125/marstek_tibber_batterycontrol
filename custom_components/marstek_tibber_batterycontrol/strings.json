@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Set up Marstek Tibber Battery Control",
-        "description": "Connect your Tibber account, optionally the local Wi-Fi IP of your Marstek Venus E 3.0 (Open API UDP port 30000), a Shelly 3EM / HA grid power sensor, and/or a local Tibber Pulse Bridge for direct phase power, voltage, current, and energy telemetry. The integration starts in safe Simulation Mode (Dry-Run) by default.",
+        "description": "Connect your Tibber account, optionally the local Wi-Fi IP of your Marstek Venus E 3.0 (Open API UDP port 30000), a Shelly 3EM / HA grid power sensor, and/or a local Tibber Pulse Bridge for direct phase power, voltage, current, and energy telemetry (with optional Shelly Pro 3EM UDP emulation). The integration starts in safe Simulation Mode (Dry-Run) by default.",
         "data": {
           "tibber_token": "Tibber API Access Token",
           "marstek_host": "Marstek Venus E 3.0 IP address (leave empty for pure simulation)",
@@ -12,7 +12,8 @@
           "pulse_host": "Tibber Pulse Bridge local IP / hostname (optional, e.g. 192.168.1.50)",
           "pulse_api_token": "Tibber Pulse Bridge API Token (FW ≥ 2062 / Dec 2026+, optional)",
           "pulse_password": "Tibber Pulse Bridge admin password (classic Basic Auth, optional)",
-          "pulse_node_id": "Tibber Pulse node ID (usually 1)"
+          "pulse_node_id": "Tibber Pulse node ID (usually 1)",
+          "shelly_emulator_enabled": "Emulate Shelly Pro 3EM over UDP (ports 1010 & 2220, requires Pulse Local)"
         }
       },
       "select_home": {
@@ -31,7 +32,8 @@
       "missing_pulse_credentials": "Please provide either a Tibber Pulse Bridge API Token or the Bridge admin password.",
       "invalid_pulse_auth": "Tibber Pulse Bridge rejected the API Token or admin password (HTTP 401/403).",
       "cannot_connect_pulse": "Could not reach the Tibber Pulse Bridge at this IP/hostname. Make sure its local web server is enabled.",
-      "pulse_no_data": "Connected to the Tibber Pulse Bridge, but no valid SML/OBIS meter data could be decoded. Check node ID and meter optical alignment."
+      "pulse_no_data": "Connected to the Tibber Pulse Bridge, but no valid SML/OBIS meter data could be decoded. Check node ID and meter optical alignment.",
+      "invalid_shelly_ports": "Invalid Shelly UDP port list. Use comma-separated ports between 1 and 65535 (e.g. 1010,2220)."
     },
     "abort": {
       "already_configured": "This Tibber home is already configured."
@@ -40,8 +42,8 @@
   "options": {
     "step": {
       "init": {
-        "title": "Battery, Tibber Pulse Local, Shelly 3EM & Economics Settings",
-        "description": "While Simulation Mode is active, no write commands are ever sent to the Marstek Venus E 3.0. If a local Tibber Pulse Bridge is configured, its live grid power is used directly (with the HA grid power entity as automatic fallback).",
+        "title": "Battery, Tibber Pulse Local, Shelly 3EM Emulator & Economics Settings",
+        "description": "While Simulation Mode is active, no write commands are ever sent to the Marstek Venus E 3.0. If a local Tibber Pulse Bridge is configured, its live grid power is used directly (with the HA grid power entity as automatic fallback) and can optionally be re-served as a virtual Shelly Pro 3EM over UDP.",
         "data": {
           "simulation_mode": "Simulation Mode (Dry-Run, read-only)",
           "marstek_host": "Marstek Venus E 3.0 IP address",
@@ -51,6 +53,9 @@
           "pulse_api_token": "Tibber Pulse Bridge API Token (FW ≥ 2062 / Dec 2026+)",
           "pulse_password": "Tibber Pulse Bridge admin password (classic Basic Auth)",
           "pulse_node_id": "Tibber Pulse node ID (usually 1)",
+          "shelly_emulator_enabled": "Emulate Shelly Pro 3EM over UDP (re-serve Tibber Pulse Local power)",
+          "shelly_emulator_ports": "Shelly 3EM emulator UDP port(s) (e.g. 1010,2220)",
+          "shelly_emulator_power_offset_w": "Shelly 3EM emulator power offset (W, e.g. -20 for gentle zero-feed bias)",
           "capacity_kwh": "Battery storage size (kWh)",
           "daily_consumption_kwh": "Average daily consumption (kWh/day)",
           "max_charge_cycles_per_day": "Max charge cycles per day",
@@ -72,7 +77,8 @@
       "missing_pulse_credentials": "Please provide either a Tibber Pulse Bridge API Token or the Bridge admin password.",
       "invalid_pulse_auth": "Tibber Pulse Bridge rejected the API Token or admin password (HTTP 401/403).",
       "cannot_connect_pulse": "Could not reach the Tibber Pulse Bridge at this IP/hostname. Make sure its local web server is enabled.",
-      "pulse_no_data": "Connected to the Tibber Pulse Bridge, but no valid SML/OBIS meter data could be decoded. Check node ID and meter optical alignment."
+      "pulse_no_data": "Connected to the Tibber Pulse Bridge, but no valid SML/OBIS meter data could be decoded. Check node ID and meter optical alignment.",
+      "invalid_shelly_ports": "Invalid Shelly UDP port list. Use comma-separated ports between 1 and 65535 (e.g. 1010,2220)."
     }
   },
   "entity": {
@@ -129,11 +135,13 @@
       "charging_active": { "name": "Charging Active" },
       "discharging_active": { "name": "Discharging Active" },
       "marstek_connected": { "name": "Marstek Connected" },
-      "pulse_connected": { "name": "Tibber Pulse Connected" }
+      "pulse_connected": { "name": "Tibber Pulse Connected" },
+      "shelly_emulator_active": { "name": "Shelly 3EM Emulator Active" }
     },
     "switch": {
       "simulation_mode": { "name": "Simulation Mode (Dry-Run)" },
-      "controller_enabled": { "name": "Controller Enabled" }
+      "controller_enabled": { "name": "Controller Enabled" },
+      "shelly_udp_emulator": { "name": "Shelly 3EM UDP Emulator" }
     },
     "number": {
       "capacity_kwh": { "name": "Battery Storage Size" },

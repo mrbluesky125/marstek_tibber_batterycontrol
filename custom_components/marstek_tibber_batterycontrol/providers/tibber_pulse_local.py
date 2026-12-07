@@ -800,6 +800,10 @@ class TibberPulseLocalClient:
         self._cached_node_info: dict[str, Any] = {}
         self._last_nodes_fetch: float = 0.0
 
+        self._live_lock = asyncio.Lock()
+        self._last_live_status: PulseLocalStatus | None = None
+        self._last_live_monotonic: float = 0.0
+
     @property
     def host(self) -> str:
         """Return normalized bridge host."""
@@ -878,18 +882,27 @@ class TibberPulseLocalClient:
             # Transient probe failure -> use classic URLs for now and retry probe next poll
             _LOGGER.debug("Tibber Pulse firmware probe skipped (%s); trying classic endpoints", err)
 
-    async def _fetch_meter_payload(self) -> tuple[list[ObisEntry], str, bytes | None]:
+    async def _fetch_meter_payload(
+        self,
+        *,
+        max_retries: int | None = None,
+        timeout_s: float | None = None,
+        retry_delay_s: float | None = None,
+    ) -> tuple[list[ObisEntry], str, bytes | None]:
         """Fetch and decode the live meter frame with retries on transient SML buffer errors."""
         last_parse_error: Exception | None = None
         tried_endpoint_fallback = False
+        retries = self._max_retries if max_retries is None else max(1, int(max_retries))
+        req_timeout = self._timeout_s if timeout_s is None else float(timeout_s)
+        delay_s = self._retry_delay_s if retry_delay_s is None else max(0.0, float(retry_delay_s))
 
-        for attempt in range(self._max_retries):
+        for attempt in range(retries):
             try:
                 async with self._session.get(
                     self.data_url,
                     headers=self._headers,
                     ssl=False,
-                    timeout=_make_timeout(self._timeout_s),
+                    timeout=_make_timeout(req_timeout),
                 ) as response:
                     if response.status in (401, 403):
                         raise PulseLocalAuthError(
@@ -902,7 +915,7 @@ class TibberPulseLocalClient:
                             self.data_url,
                             headers=self._headers,
                             ssl=False,
-                            timeout=_make_timeout(self._timeout_s),
+                            timeout=_make_timeout(req_timeout),
                         ) as fallback_resp:
                             if fallback_resp.status in (401, 403):
                                 raise PulseLocalAuthError(
@@ -941,18 +954,18 @@ class TibberPulseLocalClient:
                 return decode_pulse_payload(raw_bytes)
             except PulseLocalParseError as err:
                 last_parse_error = err
-                if attempt + 1 < self._max_retries:
+                if attempt + 1 < retries:
                     _LOGGER.debug(
                         "Tibber Pulse decode retry %d/%d after %s",
                         attempt + 1,
-                        self._max_retries,
+                        retries,
                         err,
                     )
-                    if self._retry_delay_s > 0:
-                        await asyncio.sleep(self._retry_delay_s)
+                    if delay_s > 0:
+                        await asyncio.sleep(delay_s)
 
         raise PulseLocalParseError(
-            f"Failed to decode Tibber Pulse data after {self._max_retries} attempts: "
+            f"Failed to decode Tibber Pulse data after {retries} attempts: "
             f"{last_parse_error}"
         )
 
@@ -1030,7 +1043,72 @@ class TibberPulseLocalClient:
             metrics=self._cached_metrics,
             node_info=self._cached_node_info,
         )
+        self._last_live_status = status
+        self._last_live_monotonic = time.monotonic()
         return status
+
+    async def async_get_live_reading(
+        self,
+        *,
+        max_age_s: float = 1.5,
+        stale_fallback_s: float = 15.0,
+    ) -> PulseLocalStatus:
+        """Return a fresh low-latency meter reading for closed-loop UDP emulation.
+
+        Uses single-flight locking and a short cache window (default 1.5s) to
+        deliver ~1-2s real-time power readings to batteries such as the Marstek
+        Venus E 3.0 without overwhelming the ESP32 Tibber Pulse Bridge.
+        """
+        if not self.configured:
+            return PulseLocalStatus(configured=False, available=False)
+
+        async with self._live_lock:
+            now_mono = time.monotonic()
+            if (
+                self._last_live_status is not None
+                and self._last_live_status.available
+                and (now_mono - self._last_live_monotonic) < max_age_s
+            ):
+                return self._last_live_status
+
+            try:
+                await self._detect_firmware_if_needed()
+                entries, protocol, server_id = await self._fetch_meter_payload(
+                    max_retries=2,
+                    timeout_s=min(self._timeout_s, 3.0),
+                    retry_delay_s=min(self._retry_delay_s, 0.2),
+                )
+                status = build_pulse_status_from_obis(
+                    entries,
+                    protocol=protocol,
+                    server_id=server_id,
+                    bridge_fw_version=self._bridge_fw_version,
+                )
+                apply_bridge_metrics(
+                    status,
+                    metrics=self._cached_metrics,
+                    node_info=self._cached_node_info,
+                )
+                self._last_live_status = status
+                self._last_live_monotonic = time.monotonic()
+                return status
+            except (PulseLocalError, Exception) as err:
+                if (
+                    self._last_live_status is not None
+                    and self._last_live_status.available
+                    and (time.monotonic() - self._last_live_monotonic) < stale_fallback_s
+                ):
+                    _LOGGER.debug(
+                        "Tibber Pulse fast poll glitch (%s); serving recent cached reading",
+                        err,
+                    )
+                    return self._last_live_status
+                return PulseLocalStatus(
+                    configured=True,
+                    available=False,
+                    bridge_fw_version=self._bridge_fw_version,
+                    last_error=str(err),
+                )
 
     async def async_get_status(self) -> PulseLocalStatus:
         """Poll the local Tibber Pulse Bridge; never raises on transient offline errors."""
@@ -1038,21 +1116,24 @@ class TibberPulseLocalClient:
             return PulseLocalStatus(configured=False, available=False)
 
         try:
-            await self._detect_firmware_if_needed()
-            entries, protocol, server_id = await self._fetch_meter_payload()
-            await self._refresh_optional_metadata(force=False)
-            status = build_pulse_status_from_obis(
-                entries,
-                protocol=protocol,
-                server_id=server_id,
-                bridge_fw_version=self._bridge_fw_version,
-            )
-            apply_bridge_metrics(
-                status,
-                metrics=self._cached_metrics,
-                node_info=self._cached_node_info,
-            )
-            return status
+            async with self._live_lock:
+                await self._detect_firmware_if_needed()
+                entries, protocol, server_id = await self._fetch_meter_payload()
+                await self._refresh_optional_metadata(force=False)
+                status = build_pulse_status_from_obis(
+                    entries,
+                    protocol=protocol,
+                    server_id=server_id,
+                    bridge_fw_version=self._bridge_fw_version,
+                )
+                apply_bridge_metrics(
+                    status,
+                    metrics=self._cached_metrics,
+                    node_info=self._cached_node_info,
+                )
+                self._last_live_status = status
+                self._last_live_monotonic = time.monotonic()
+                return status
         except PulseLocalError as err:
             _LOGGER.warning("Tibber Pulse Local poll failed (%s): %s", self._host, err)
             return PulseLocalStatus(

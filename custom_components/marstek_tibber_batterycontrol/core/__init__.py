@@ -14,6 +14,7 @@ from .models import (
     PriceSlot,
     PulseLocalStatus,
     SavingsState,
+    ShellyEmulatorStatus,
     SimulationStepResult,
     SwitchingEvent,
 )
@@ -45,6 +46,7 @@ __all__ = [
     "PulseLocalStatus",
     "SavingsState",
     "SavingsTracker",
+    "ShellyEmulatorStatus",
     "SimulationStepResult",
     "SpreadSlotStrategy",
     "SwitchingEvent",

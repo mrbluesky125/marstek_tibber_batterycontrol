@@ -108,6 +108,26 @@ class PulseLocalStatus:
 
 
 @dataclass(slots=True)
+class ShellyEmulatorStatus:
+    """Live runtime status of the built-in Shelly Pro 3EM UDP emulator."""
+
+    enabled: bool = False
+    running: bool = False
+    device_id: str = ""
+    mac_address: str = ""
+    bound_ports: tuple[int, ...] = ()
+    power_offset_w: float = 0.0
+    requests_served: int = 0
+    last_client_ip: str | None = None
+    last_client_port: int | None = None
+    last_request_at: datetime | None = None
+    last_sent_total_power_w: float | None = None
+    last_sent_phases_w: tuple[float, float, float] | None = None
+    mdns_registered: bool = False
+    last_error: str | None = None
+
+
+@dataclass(slots=True)
 class ControllerConfig:
     """Runtime configuration parameters for optimization and simulation."""
 

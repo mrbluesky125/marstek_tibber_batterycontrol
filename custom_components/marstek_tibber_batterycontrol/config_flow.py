@@ -46,6 +46,9 @@ from .const import (
     CONF_PULSE_NODE_ID,
     CONF_PULSE_PASSWORD,
     CONF_ROUND_TRIP_EFFICIENCY,
+    CONF_SHELLY_EMULATOR_ENABLED,
+    CONF_SHELLY_EMULATOR_PORTS,
+    CONF_SHELLY_EMULATOR_POWER_OFFSET_W,
     CONF_SIMULATION_MODE,
     CONF_TIBBER_HOME_ID,
     CONF_TIBBER_HOME_NAME,
@@ -66,6 +69,9 @@ from .const import (
     DEFAULT_POLL_INTERVAL_SECONDS,
     DEFAULT_PULSE_NODE_ID,
     DEFAULT_ROUND_TRIP_EFFICIENCY,
+    DEFAULT_SHELLY_EMULATOR_ENABLED,
+    DEFAULT_SHELLY_EMULATOR_PORTS,
+    DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
     DEFAULT_SIMULATION_MODE,
     DOMAIN,
 )
@@ -77,6 +83,7 @@ from .providers.base import (
     PriceProviderConnectionError,
     PriceProviderError,
 )
+from .providers.shelly_udp_emulator import parse_udp_ports
 from .providers.tibber import TibberGraphQLProvider
 from .providers.tibber_pulse_local import (
     PulseLocalAuthError,
@@ -198,6 +205,11 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors["base"] = pulse_err
 
             if not errors:
+                shelly_emulator_enabled = bool(
+                    user_input.get(
+                        CONF_SHELLY_EMULATOR_ENABLED, DEFAULT_SHELLY_EMULATOR_ENABLED
+                    )
+                )
                 self._user_input = {
                     CONF_TIBBER_TOKEN: token,
                     CONF_MARSTEK_HOST: host,
@@ -207,6 +219,7 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_PULSE_API_TOKEN: pulse_api_token,
                     CONF_PULSE_PASSWORD: pulse_password,
                     CONF_PULSE_NODE_ID: pulse_node_id,
+                    CONF_SHELLY_EMULATOR_ENABLED: shelly_emulator_enabled and bool(pulse_host),
                 }
                 self._homes = homes
                 if len(homes) == 1:
@@ -247,6 +260,10 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
                         min=1, max=25, step=1, mode=NumberSelectorMode.BOX
                     )
                 ),
+                vol.Optional(
+                    CONF_SHELLY_EMULATOR_ENABLED,
+                    default=DEFAULT_SHELLY_EMULATOR_ENABLED,
+                ): BooleanSelector(),
             }
         )
 
@@ -285,6 +302,11 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(f"marstek_tibber_{home.home_id}")
         self._abort_if_unique_id_configured()
 
+        initial_emulator_enabled = bool(
+            self._user_input.get(
+                CONF_SHELLY_EMULATOR_ENABLED, DEFAULT_SHELLY_EMULATOR_ENABLED
+            )
+        )
         data = {
             **self._user_input,
             CONF_TIBBER_HOME_ID: home.home_id,
@@ -296,6 +318,9 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
             data=data,
             options={
                 CONF_SIMULATION_MODE: DEFAULT_SIMULATION_MODE,
+                CONF_SHELLY_EMULATOR_ENABLED: initial_emulator_enabled,
+                CONF_SHELLY_EMULATOR_PORTS: DEFAULT_SHELLY_EMULATOR_PORTS,
+                CONF_SHELLY_EMULATOR_POWER_OFFSET_W: DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
                 CONF_CAPACITY_KWH: DEFAULT_CAPACITY_KWH,
                 CONF_DAILY_CONSUMPTION_KWH: DEFAULT_DAILY_CONSUMPTION_KWH,
                 CONF_MAX_CHARGE_CYCLES_PER_DAY: DEFAULT_MAX_CHARGE_CYCLES_PER_DAY,
@@ -321,7 +346,7 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class MarstekTibberOptionsFlow(OptionsFlow):
-    """Allow tuning hardware, Tibber Pulse Local, Shelly 3EM entity, economics and simulation settings in UI."""
+    """Allow tuning hardware, Tibber Pulse Local, Shelly 3EM UDP emulator, economics and simulation settings in UI."""
 
     def _current(self, key: str, default: Any) -> Any:
         if key in self.config_entry.options:
@@ -354,6 +379,26 @@ class MarstekTibberOptionsFlow(OptionsFlow):
             merged[CONF_PULSE_PASSWORD] = new_pulse_password
             merged[CONF_PULSE_NODE_ID] = new_pulse_node_id
 
+            raw_shelly_ports = str(
+                merged.get(CONF_SHELLY_EMULATOR_PORTS, DEFAULT_SHELLY_EMULATOR_PORTS)
+                or DEFAULT_SHELLY_EMULATOR_PORTS
+            ).strip()
+            try:
+                parsed_ports = parse_udp_ports(raw_shelly_ports)
+                merged[CONF_SHELLY_EMULATOR_PORTS] = ",".join(str(p) for p in parsed_ports)
+            except ValueError:
+                errors["base"] = "invalid_shelly_ports"
+
+            merged[CONF_SHELLY_EMULATOR_ENABLED] = bool(
+                merged.get(CONF_SHELLY_EMULATOR_ENABLED, DEFAULT_SHELLY_EMULATOR_ENABLED)
+            )
+            merged[CONF_SHELLY_EMULATOR_POWER_OFFSET_W] = float(
+                merged.get(
+                    CONF_SHELLY_EMULATOR_POWER_OFFSET_W,
+                    DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
+                )
+            )
+
             merged[CONF_MAX_CHARGE_CYCLES_PER_DAY] = int(
                 round(
                     float(
@@ -383,9 +428,9 @@ class MarstekTibberOptionsFlow(OptionsFlow):
                 or new_pulse_node_id != prev_pulse_node_id
             )
 
-            if new_pulse_host and not (new_pulse_token or new_pulse_password):
+            if not errors and new_pulse_host and not (new_pulse_token or new_pulse_password):
                 errors["base"] = "missing_pulse_credentials"
-            elif new_pulse_host and pulse_changed:
+            elif not errors and new_pulse_host and pulse_changed:
                 session = async_get_clientsession(self.hass)
                 pulse_err = await _async_validate_pulse_settings(
                     session=session,
@@ -446,6 +491,36 @@ class MarstekTibberOptionsFlow(OptionsFlow):
                 ): NumberSelector(
                     NumberSelectorConfig(
                         min=1, max=25, step=1, mode=NumberSelectorMode.BOX
+                    )
+                ),
+                vol.Required(
+                    CONF_SHELLY_EMULATOR_ENABLED,
+                    default=bool(
+                        self._current(
+                            CONF_SHELLY_EMULATOR_ENABLED, DEFAULT_SHELLY_EMULATOR_ENABLED
+                        )
+                    ),
+                ): BooleanSelector(),
+                vol.Required(
+                    CONF_SHELLY_EMULATOR_PORTS,
+                    default=str(
+                        self._current(
+                            CONF_SHELLY_EMULATOR_PORTS, DEFAULT_SHELLY_EMULATOR_PORTS
+                        )
+                        or DEFAULT_SHELLY_EMULATOR_PORTS
+                    ),
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+                vol.Required(
+                    CONF_SHELLY_EMULATOR_POWER_OFFSET_W,
+                    default=float(
+                        self._current(
+                            CONF_SHELLY_EMULATOR_POWER_OFFSET_W,
+                            DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=-500, max=500, step=5, unit_of_measurement="W", mode=NumberSelectorMode.BOX
                     )
                 ),
                 vol.Required(

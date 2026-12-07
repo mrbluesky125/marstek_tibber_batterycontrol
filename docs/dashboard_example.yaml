@@ -293,10 +293,12 @@ views:
     icon: mdi:transmission-tower
     cards:
       - type: entities
-        title: Tibber Pulse Local – Live Smart Meter
+        title: Tibber Pulse Local – Live Smart Meter & Shelly 3EM Emulator
         show_header_toggle: false
         entities:
           - entity: binary_sensor.<device_prefix>_tibber_pulse_connected
+          - entity: switch.<device_prefix>_shelly_3em_udp_emulator
+          - entity: binary_sensor.<device_prefix>_shelly_3em_emulator_active
           - entity: sensor.<device_prefix>_grid_power_pulse_local
           - entity: sensor.<device_prefix>_grid_power_l1_pulse_local
           - entity: sensor.<device_prefix>_grid_power_l2_pulse_local
