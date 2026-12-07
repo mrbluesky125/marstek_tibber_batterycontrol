@@ -3,17 +3,17 @@
     "step": {
       "user": {
         "title": "Set up Marstek Tibber Battery Control",
-        "description": "Connect your Tibber account, optionally the local Wi-Fi IP of your Marstek Venus E 3.0 (Open API UDP port 30000), a Shelly 3EM / HA grid power sensor, and/or a local Tibber Pulse Bridge for direct phase power, voltage, current, and energy telemetry (with optional Shelly Pro 3EM UDP emulation). The integration starts in safe Simulation Mode (Dry-Run) by default.",
+        "description": "Connect your Tibber account, select an auto-discovered Marstek Venus E 3.0 (or enter its local IP), and optionally add an HA grid power sensor and/or a local Tibber Pulse Bridge (with optional Shelly Pro 3EM UDP emulation). The integration starts in safe Simulation Mode (Dry-Run) by default.",
         "data": {
           "tibber_token": "Tibber API Access Token",
-          "marstek_host": "Marstek Venus E 3.0 IP address (leave empty for pure simulation)",
+          "marstek_host": "Marstek Venus E 3.0 IP address (auto-discovered or enter manually; leave empty for simulation)",
           "marstek_port": "Marstek Open API UDP port",
           "grid_power_entity": "Shelly 3EM / HA grid power sensor (optional)",
           "pulse_host": "Tibber Pulse Bridge local IP / hostname (optional, e.g. 192.168.1.50)",
           "pulse_api_token": "Tibber Pulse Bridge API Token (FW ≥ 2062 / Dec 2026+, optional)",
           "pulse_password": "Tibber Pulse Bridge admin password (classic Basic Auth, optional)",
           "pulse_node_id": "Tibber Pulse node ID (usually 1)",
-          "shelly_emulator_enabled": "Emulate Shelly Pro 3EM over UDP (ports 1010 & 2220, requires Pulse Local)"
+          "shelly_emulator_enabled": "Emulate Shelly Pro 3EM over UDP (ports 1010 & 2220, uses Pulse Local or HA grid sensor)"
         }
       },
       "select_home": {
@@ -43,19 +43,22 @@
     "step": {
       "init": {
         "title": "Battery, Tibber Pulse Local, Shelly 3EM Emulator & Economics Settings",
-        "description": "While Simulation Mode is active, no write commands are ever sent to the Marstek Venus E 3.0. If a local Tibber Pulse Bridge is configured, its live grid power is used directly (with the HA grid power entity as automatic fallback) and can optionally be re-served as a virtual Shelly Pro 3EM over UDP.",
+        "description": "While Simulation Mode is active, no write commands are ever sent to the Marstek Venus E 3.0. Live grid power is read from Tibber Pulse Local (with your HA grid power entity as automatic fallback) and can be re-served as a virtual Shelly Pro 3EM over UDP from either source.",
         "data": {
           "simulation_mode": "Simulation Mode (Dry-Run, read-only)",
           "marstek_host": "Marstek Venus E 3.0 IP address",
           "marstek_port": "Marstek Open API UDP port",
-          "grid_power_entity": "Shelly 3EM / HA grid power sensor (W, optional fallback)",
+          "grid_power_entity": "Shelly 3EM / HA grid power sensor (W, optional)",
           "pulse_host": "Tibber Pulse Bridge local IP / hostname (leave empty to disable)",
           "pulse_api_token": "Tibber Pulse Bridge API Token (FW ≥ 2062 / Dec 2026+)",
           "pulse_password": "Tibber Pulse Bridge admin password (classic Basic Auth)",
           "pulse_node_id": "Tibber Pulse node ID (usually 1)",
-          "shelly_emulator_enabled": "Emulate Shelly Pro 3EM over UDP (re-serve Tibber Pulse Local power)",
+          "shelly_emulator_enabled": "Emulate Shelly Pro 3EM over UDP (re-serve Pulse Local or HA grid sensor)",
           "shelly_emulator_ports": "Shelly 3EM emulator UDP port(s) (e.g. 1010,2220)",
           "shelly_emulator_power_offset_w": "Shelly 3EM emulator power offset (W, e.g. -20 for gentle zero-feed bias)",
+          "adaptive_load_profile": "Self-learning 24h load profile (weekday vs. weekend)",
+          "manual_override_timeout_hours": "Manual override auto-reset timer (hours, 0 = disabled)",
+          "battery_purchase_price_eur": "Battery purchase price for ROI / payback estimate (EUR, 0 = disabled)",
           "capacity_kwh": "Battery storage size (kWh)",
           "daily_consumption_kwh": "Average daily consumption (kWh/day)",
           "max_charge_cycles_per_day": "Max charge cycles per day",
@@ -95,14 +98,20 @@
       "next_charge_start": { "name": "Next Charge Start" },
       "next_discharge_start": { "name": "Next Discharge Start" },
       "last_switch_time": { "name": "Last Switch Time" },
+      "learned_daily_consumption": { "name": "Learned Daily Consumption" },
       "current_price": { "name": "Current Electricity Price" },
       "break_even_discharge_price": { "name": "Break-Even Discharge Price" },
       "daily_price_spread": { "name": "Daily Price Spread" },
+      "effective_price_with_battery": { "name": "Effective Electricity Price (With Battery)" },
+      "effective_price_without_battery": { "name": "Effective Electricity Price (Without Battery)" },
+      "estimated_payback_years": { "name": "Estimated Payback Time" },
       "marstek_soc": { "name": "Marstek Battery SoC (Live)" },
       "marstek_power": { "name": "Marstek Battery Power (Live)" },
       "marstek_operating_mode": { "name": "Marstek Operating Mode (Live)" },
       "live_stored_price": { "name": "Stored Energy Price (Live)" },
       "live_daily_savings": { "name": "Daily Savings (Live)" },
+      "live_monthly_savings": { "name": "Monthly Savings (Live)" },
+      "live_yearly_savings": { "name": "Yearly Savings (Live)" },
       "live_total_savings": { "name": "Total Savings (Live)" },
       "live_charged_energy": { "name": "Charged Energy (Live)" },
       "live_discharged_energy": { "name": "Discharged Energy (Live)" },
@@ -142,6 +151,17 @@
       "simulation_mode": { "name": "Simulation Mode (Dry-Run)" },
       "controller_enabled": { "name": "Controller Enabled" },
       "shelly_udp_emulator": { "name": "Shelly 3EM UDP Emulator" }
+    },
+    "select": {
+      "manual_override": {
+        "name": "Manual Control Override",
+        "state": {
+          "auto": "Auto (Optimizer)",
+          "force_charge": "Force Charge",
+          "force_hold": "Force Hold",
+          "force_discharge": "Force Discharge"
+        }
+      }
     },
     "number": {
       "capacity_kwh": { "name": "Battery Storage Size" },

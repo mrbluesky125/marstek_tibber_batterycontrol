@@ -1,12 +1,15 @@
 """Platform-independent core package for Marstek Tibber Battery Control."""
 
 from .live_metering import LiveMeteringResult, LiveMeteringTracker
+from .load_profile import AdaptiveLoadProfile
 from .models import (
     BatteryCommand,
     BatteryStatus,
     ControlAction,
     ControllerConfig,
     DischargeMode,
+    ManualOverrideMode,
+    ManualOverrideState,
     OptimizationContext,
     OptimizationPlan,
     PlannedWindow,
@@ -28,6 +31,7 @@ from .savings import SavingsTracker, split_efficiency
 from .simulator import BatterySimulator
 
 __all__ = [
+    "AdaptiveLoadProfile",
     "BatteryCommand",
     "BatterySimulator",
     "BatteryStatus",
@@ -37,6 +41,8 @@ __all__ = [
     "HOURLY_LOAD_WEIGHTS",
     "LiveMeteringResult",
     "LiveMeteringTracker",
+    "ManualOverrideMode",
+    "ManualOverrideState",
     "OptimizationContext",
     "OptimizationPlan",
     "OptimizationStrategy",

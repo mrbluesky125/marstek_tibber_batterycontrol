@@ -34,6 +34,7 @@ def _shelly_emulator_attrs(data: CoordinatorData) -> dict[str, Any]:
     s = data.shelly_emulator_status
     return {
         "enabled": s.enabled,
+        "source": s.source,
         "device_id": s.device_id,
         "mac_address": s.mac_address,
         "bound_ports": list(s.bound_ports),
@@ -89,6 +90,9 @@ PULSE_BINARY_SENSOR_DESCRIPTIONS: tuple[MarstekTibberBinarySensorDescription, ..
         icon="mdi:lan-connect",
         is_on_fn=lambda d: d.pulse_status.available,
     ),
+)
+
+EMULATOR_BINARY_SENSOR_DESCRIPTIONS: tuple[MarstekTibberBinarySensorDescription, ...] = (
     MarstekTibberBinarySensorDescription(
         key="shelly_emulator_active",
         translation_key="shelly_emulator_active",
@@ -113,6 +117,8 @@ async def async_setup_entry(
     )
     if coordinator.pulse_enabled:
         descriptions.extend(PULSE_BINARY_SENSOR_DESCRIPTIONS)
+    if coordinator.shelly_emulator_available:
+        descriptions.extend(EMULATOR_BINARY_SENSOR_DESCRIPTIONS)
     async_add_entities(
         MarstekTibberBinarySensor(coordinator, description)
         for description in descriptions

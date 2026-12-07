@@ -215,6 +215,7 @@ class ShellyPro3EmUdpEmulator:
         self._mdns_registered = False
 
         self._requests_served = 0
+        self._last_source: str = "none"
         self._last_client_ip: str | None = None
         self._last_client_port: int | None = None
         self._last_request_at: datetime | None = None
@@ -255,11 +256,15 @@ class ShellyPro3EmUdpEmulator:
         """Record whether mDNS ``_shelly._tcp.local.`` advertisement is active."""
         self._mdns_registered = bool(registered)
 
-    def get_status(self, *, enabled: bool) -> ShellyEmulatorStatus:
+    def get_status(
+        self, *, enabled: bool, default_source: str = "none"
+    ) -> ShellyEmulatorStatus:
         """Return an immutable snapshot of emulator runtime status and diagnostics."""
+        active_source = self._last_source if self._last_source != "none" else default_source
         return ShellyEmulatorStatus(
             enabled=enabled,
             running=self._running,
+            source=active_source,
             device_id=self._device_id,
             mac_address=self._mac_address,
             bound_ports=self._bound_ports,
@@ -547,6 +552,12 @@ class ShellyPro3EmUdpEmulator:
                 self._last_client_ip = addr[0]
                 self._last_client_port = addr[1]
                 self._last_request_at = datetime.now(UTC)
+                if pulse_status is not None and pulse_status.available:
+                    self._last_source = (
+                        "ha_entity"
+                        if pulse_status.protocol == "ha_entity"
+                        else "tibber_pulse_local"
+                    )
                 if total_w is not None:
                     self._last_sent_total_power_w = total_w
                 if phases_w is not None:
@@ -559,19 +570,49 @@ class ShellyPro3EmUdpEmulator:
 
 def create_pulse_backed_shelly_emulator(
     *,
-    pulse_client: Any,
+    pulse_client: Any | None = None,
+    fallback_power_reader: Callable[[], float | None] | None = None,
     ports: Sequence[int] = (1010, 2220),
     device_seed: str = "marstek-tibber-pulse",
     power_offset_w: float = 0.0,
     live_cache_s: float = SHELLY_EMULATOR_LIVE_CACHE_SECONDS,
     stale_limit_s: float = SHELLY_EMULATOR_STALE_LIMIT_SECONDS,
 ) -> ShellyPro3EmUdpEmulator:
-    """Create a ``ShellyPro3EmUdpEmulator`` wired to ``TibberPulseLocalClient.async_get_live_reading``."""
+    """Create a ``ShellyPro3EmUdpEmulator`` fed by Tibber Pulse Local and/or any HA grid sensor.
+
+    When a local Tibber Pulse Bridge is configured and reachable, its live (and
+    optionally 3-phase) readings take priority. Otherwise — or if Pulse is not
+    configured — ``fallback_power_reader`` (e.g. a Home Assistant ``sensor.*``
+    power entity from Tasmota/Hichi, Fronius, SMA, Sungrow, or DSMR) is served
+    transparently as a virtual Shelly Pro 3EM meter.
+    """
 
     async def _read_live() -> PulseLocalStatus:
-        return await pulse_client.async_get_live_reading(
-            max_age_s=live_cache_s,
-            stale_fallback_s=stale_limit_s,
+        if pulse_client is not None and getattr(pulse_client, "configured", True):
+            status = await pulse_client.async_get_live_reading(
+                max_age_s=live_cache_s,
+                stale_fallback_s=stale_limit_s,
+            )
+            if status.available and status.total_power_w is not None:
+                return status
+
+        if fallback_power_reader is not None:
+            fallback_w = fallback_power_reader()
+            if fallback_w is not None:
+                return PulseLocalStatus(
+                    configured=True,
+                    available=True,
+                    total_power_w=float(fallback_w),
+                    protocol="ha_entity",
+                )
+
+        return PulseLocalStatus(
+            configured=bool(
+                (pulse_client is not None and getattr(pulse_client, "configured", False))
+                or fallback_power_reader is not None
+            ),
+            available=False,
+            last_error="No live grid power reading available from Tibber Pulse Local or HA sensor",
         )
 
     return ShellyPro3EmUdpEmulator(

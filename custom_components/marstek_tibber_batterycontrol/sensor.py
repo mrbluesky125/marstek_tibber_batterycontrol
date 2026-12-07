@@ -43,14 +43,26 @@ class MarstekTibberSensorDescription(SensorEntityDescription):
     attrs_fn: Callable[[CoordinatorData], dict[str, Any]] | None = None
 
 
+def _active_savings(data: CoordinatorData) -> SavingsState:
+    return data.sim_savings if data.config.simulation_mode else data.live_savings
+
+
 def _planned_action_attrs(data: CoordinatorData) -> dict[str, Any]:
     plan = data.plan
-    active_savings = data.sim_savings if data.config.simulation_mode else data.live_savings
+    active_savings = _active_savings(data)
     attrs: dict[str, Any] = {
         "reason": plan.current_reason,
         "operation_mode": "simulation" if data.config.simulation_mode else "live",
         "simulation_mode": data.config.simulation_mode,
         "controller_enabled": data.config.controller_enabled,
+        "manual_override": data.manual_override.mode.value,
+        "manual_override_expires_at": (
+            data.manual_override.expires_at.isoformat()
+            if data.manual_override.expires_at
+            else None
+        ),
+        "adaptive_load_profile_enabled": data.config.adaptive_load_profile,
+        "adaptive_load_profile_coverage_pct": data.load_profile.coverage_pct,
         "price_resolution": data.price_resolution,
         "capacity_kwh": data.config.capacity_kwh,
         "daily_consumption_kwh": data.config.daily_consumption_kwh,
@@ -104,8 +116,12 @@ def _savings_attrs(
     s: SavingsState, grid_power_w: float | None, grid_power_source: str = "none"
 ) -> dict[str, Any]:
     return {
+        "monthly_savings_eur": round(s.monthly_savings_eur, 4),
+        "yearly_savings_eur": round(s.yearly_savings_eur, 4),
         "daily_cost_without_battery_eur": round(s.daily_cost_without_battery_eur, 4),
         "daily_cost_with_battery_eur": round(s.daily_cost_with_battery_eur, 4),
+        "daily_house_load_kwh": round(s.daily_house_load_kwh, 3),
+        "total_house_load_kwh": round(s.total_house_load_kwh, 3),
         "daily_charged_kwh": round(s.daily_charged_kwh, 3),
         "daily_discharged_kwh": round(s.daily_discharged_kwh, 3),
         "avg_stored_price_eur_kwh": round(s.avg_stored_price_eur_kwh, 5),
@@ -115,6 +131,82 @@ def _savings_attrs(
             round(grid_power_w, 1) if grid_power_w is not None else None
         ),
         "last_reset_date": s.last_reset_date,
+        "last_reset_month": s.last_reset_month,
+        "last_reset_year": s.last_reset_year,
+    }
+
+
+def _effective_price_attrs(data: CoordinatorData) -> dict[str, Any]:
+    s = _active_savings(data)
+    p_without = s.effective_price_without_battery_eur_kwh
+    p_with = s.effective_price_with_battery_eur_kwh
+    saving_per_kwh = (
+        round(p_without - p_with, 5)
+        if p_without is not None and p_with is not None
+        else None
+    )
+    return {
+        "mode": "simulation" if data.config.simulation_mode else "live",
+        "saving_per_kwh_eur": saving_per_kwh,
+        "daily_price_with_battery_eur_kwh": (
+            round(s.daily_price_with_battery_eur_kwh, 5)
+            if s.daily_price_with_battery_eur_kwh is not None
+            else None
+        ),
+        "daily_price_without_battery_eur_kwh": (
+            round(s.daily_price_without_battery_eur_kwh, 5)
+            if s.daily_price_without_battery_eur_kwh is not None
+            else None
+        ),
+        "total_house_load_kwh": round(s.total_house_load_kwh, 3),
+        "total_cost_without_battery_eur": round(s.total_cost_without_battery_eur, 2),
+        "total_cost_with_battery_eur": round(
+            s.total_cost_without_battery_eur - s.total_savings_eur, 2
+        ),
+    }
+
+
+def _roi_attrs(data: CoordinatorData) -> dict[str, Any]:
+    roi = data.active_roi
+    return {
+        "mode": "simulation" if data.config.simulation_mode else "live",
+        "purchase_price_eur": roi.get("purchase_price_eur", 0.0),
+        "elapsed_days": roi.get("elapsed_days", 0.0),
+        "annualized_savings_eur": roi.get("annualized_savings_eur"),
+        "remaining_payback_years": roi.get("remaining_payback_years"),
+        "roi_progress_pct": roi.get("roi_progress_pct"),
+        "remaining_eur": roi.get("remaining_eur"),
+    }
+
+
+def _learned_load_attrs(data: CoordinatorData) -> dict[str, Any]:
+    lp = data.load_profile
+    base_kwh = data.config.daily_consumption_kwh
+    return {
+        "enabled": data.config.adaptive_load_profile,
+        "has_learned_data": lp.has_learned_data,
+        "coverage_pct": lp.coverage_pct,
+        "configured_daily_consumption_kwh": base_kwh,
+        "weekday_estimated_kwh": lp.estimated_daily_kwh(
+            is_weekend=False, daily_consumption_kwh=base_kwh
+        ),
+        "weekend_estimated_kwh": lp.estimated_daily_kwh(
+            is_weekend=True, daily_consumption_kwh=base_kwh
+        ),
+        "weekday_profile_w": [
+            round(
+                lp.predict_hour_w(hour=h, is_weekend=False, daily_consumption_kwh=base_kwh),
+                1,
+            )
+            for h in range(24)
+        ],
+        "weekend_profile_w": [
+            round(
+                lp.predict_hour_w(hour=h, is_weekend=True, daily_consumption_kwh=base_kwh),
+                1,
+            )
+            for h in range(24)
+        ],
     }
 
 
@@ -199,7 +291,20 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         value_fn=lambda d: d.switch_history[0].timestamp if d.switch_history else None,
         attrs_fn=_switch_history_attrs,
     ),
-    # --- Pricing ---
+    MarstekTibberSensorDescription(
+        key="learned_daily_consumption",
+        translation_key="learned_daily_consumption",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=2,
+        icon="mdi:home-analytics",
+        value_fn=lambda d: d.load_profile.estimated_daily_kwh(
+            is_weekend=d.plan.generated_at.weekday() >= 5,
+            daily_consumption_kwh=d.config.daily_consumption_kwh,
+        ),
+        attrs_fn=_learned_load_attrs,
+    ),
+    # --- Pricing & Tariff Analytics ---
     MarstekTibberSensorDescription(
         key="current_price",
         translation_key="current_price",
@@ -239,6 +344,43 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
             if d.plan.daily_spread_eur_kwh is not None
             else None
         ),
+    ),
+    MarstekTibberSensorDescription(
+        key="effective_price_with_battery",
+        translation_key="effective_price_with_battery",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PRICE_UNIT,
+        suggested_display_precision=4,
+        icon="mdi:currency-eur",
+        value_fn=lambda d: (
+            round(p, 5)
+            if (p := _active_savings(d).effective_price_with_battery_eur_kwh) is not None
+            else None
+        ),
+        attrs_fn=_effective_price_attrs,
+    ),
+    MarstekTibberSensorDescription(
+        key="effective_price_without_battery",
+        translation_key="effective_price_without_battery",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PRICE_UNIT,
+        suggested_display_precision=4,
+        icon="mdi:currency-eur-off",
+        value_fn=lambda d: (
+            round(p, 5)
+            if (p := _active_savings(d).effective_price_without_battery_eur_kwh) is not None
+            else None
+        ),
+    ),
+    MarstekTibberSensorDescription(
+        key="estimated_payback_years",
+        translation_key="estimated_payback_years",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement="yr",
+        suggested_display_precision=1,
+        icon="mdi:chart-timeline-variant",
+        value_fn=lambda d: d.active_roi.get("payback_years"),
+        attrs_fn=_roi_attrs,
     ),
     # --- Live Operation Telemetry & Real EUR Savings ---
     MarstekTibberSensorDescription(
@@ -294,6 +436,26 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         attrs_fn=lambda d: _savings_attrs(
             d.live_savings, d.grid_power_w, d.grid_power_source
         ),
+    ),
+    MarstekTibberSensorDescription(
+        key="live_monthly_savings",
+        translation_key="live_monthly_savings",
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        native_unit_of_measurement=CURRENCY_EUR,
+        suggested_display_precision=2,
+        icon="mdi:calendar-month",
+        value_fn=lambda d: round(d.live_savings.monthly_savings_eur, 4),
+    ),
+    MarstekTibberSensorDescription(
+        key="live_yearly_savings",
+        translation_key="live_yearly_savings",
+        device_class=SensorDeviceClass.MONETARY,
+        state_class=SensorStateClass.TOTAL,
+        native_unit_of_measurement=CURRENCY_EUR,
+        suggested_display_precision=2,
+        icon="mdi:calendar-range",
+        value_fn=lambda d: round(d.live_savings.yearly_savings_eur, 4),
     ),
     MarstekTibberSensorDescription(
         key="live_total_savings",

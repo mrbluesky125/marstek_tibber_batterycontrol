@@ -207,3 +207,41 @@ def test_offline_driver_without_host_returns_unavailable_without_network() -> No
     assert status.available is False
     assert status.soc is None
     assert status.last_error is not None
+
+
+def test_udp_lan_discovery_finds_and_deduplicates_devices() -> None:
+    """Verify Marstek.GetDevice UDP discovery parses replies and deduplicates repeat probes."""
+    from custom_components.marstek_tibber_batterycontrol.drivers.marstek_udp import (
+        async_discover_marstek_devices,
+    )
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        server = _MockVenusUdpServer()
+        transport, _ = await loop.create_datagram_endpoint(
+            lambda: server, local_addr=("127.0.0.1", 0)
+        )
+        port = transport.get_extra_info("sockname")[1]
+        try:
+            devices = await async_discover_marstek_devices(
+                port=port,
+                timeout_s=0.35,
+                broadcast_addr="127.0.0.1",
+                bind_host="127.0.0.1",
+            )
+            assert len(devices) == 1
+            dev = devices[0]
+            assert dev.host == "127.0.0.1"
+            assert dev.port == port
+            assert dev.device == "VenusE"
+            assert dev.firmware == "156"
+            assert dev.display_label == "VenusE · FW 156 (127.0.0.1)"
+            # Verify two discovery probes were broadcast and cleanly deduplicated
+            get_device_reqs = [
+                r for r in server.received_requests if r.get("method") == "Marstek.GetDevice"
+            ]
+            assert len(get_device_reqs) == 2
+        finally:
+            transport.close()
+
+    asyncio.run(_run())

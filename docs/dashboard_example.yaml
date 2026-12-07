@@ -25,6 +25,7 @@ views:
         show_header_toggle: false
         entities:
           - entity: switch.<device_prefix>_controller_enabled
+          - entity: select.<device_prefix>_manual_control_override
           - entity: binary_sensor.<device_prefix>_marstek_connected
           - entity: sensor.<device_prefix>_planned_action
           - entity: sensor.<device_prefix>_marstek_operating_mode_live
@@ -34,16 +35,22 @@ views:
           - entity: sensor.<device_prefix>_next_discharge_start
           - entity: sensor.<device_prefix>_last_switch_time
 
-      # 2) Live Savings & Pricing Metrics
+      # 2) Live Savings, ROI & Electricity Prices
       - type: entities
-        title: Live Savings & Electricity Prices
+        title: Live Savings, ROI & Electricity Prices
         entities:
           - entity: sensor.<device_prefix>_daily_savings_live
+          - entity: sensor.<device_prefix>_monthly_savings_live
+          - entity: sensor.<device_prefix>_yearly_savings_live
           - entity: sensor.<device_prefix>_total_savings_live
+          - entity: sensor.<device_prefix>_estimated_payback_time
           - entity: sensor.<device_prefix>_current_electricity_price
+          - entity: sensor.<device_prefix>_effective_electricity_price_with_battery
+          - entity: sensor.<device_prefix>_effective_electricity_price_without_battery
           - entity: sensor.<device_prefix>_stored_energy_price_live
           - entity: sensor.<device_prefix>_break_even_discharge_price
           - entity: sensor.<device_prefix>_daily_price_spread
+          - entity: sensor.<device_prefix>_learned_daily_consumption
           - entity: sensor.<device_prefix>_charged_energy_live
           - entity: sensor.<device_prefix>_discharged_energy_live
           - entity: sensor.<device_prefix>_daily_charge_cycles_live

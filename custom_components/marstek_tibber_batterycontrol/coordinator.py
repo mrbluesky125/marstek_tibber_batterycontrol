@@ -17,7 +17,9 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_ADAPTIVE_LOAD_PROFILE,
     CONF_ASSUMED_DISCHARGE_LOAD_W,
+    CONF_BATTERY_PURCHASE_PRICE_EUR,
     CONF_CAPACITY_KWH,
     CONF_CONTROLLER_ENABLED,
     CONF_CYCLE_COST_EUR_KWH,
@@ -25,6 +27,7 @@ from .const import (
     CONF_DISCHARGE_MODE,
     CONF_GRID_POWER_ENTITY,
     CONF_INITIAL_SIM_SOC_PCT,
+    CONF_MANUAL_OVERRIDE_TIMEOUT_HOURS,
     CONF_MARSTEK_HOST,
     CONF_MARSTEK_PORT,
     CONF_MAX_CHARGE_CYCLES_PER_DAY,
@@ -45,13 +48,16 @@ from .const import (
     CONF_SIMULATION_MODE,
     CONF_TIBBER_HOME_ID,
     CONF_TIBBER_TOKEN,
+    DEFAULT_ADAPTIVE_LOAD_PROFILE,
     DEFAULT_ASSUMED_DISCHARGE_LOAD_W,
+    DEFAULT_BATTERY_PURCHASE_PRICE_EUR,
     DEFAULT_CAPACITY_KWH,
     DEFAULT_CONTROLLER_ENABLED,
     DEFAULT_CYCLE_COST_EUR_KWH,
     DEFAULT_DAILY_CONSUMPTION_KWH,
     DEFAULT_DISCHARGE_MODE,
     DEFAULT_INITIAL_SIM_SOC_PCT,
+    DEFAULT_MANUAL_OVERRIDE_TIMEOUT_HOURS,
     DEFAULT_MARSTEK_PORT,
     DEFAULT_MAX_CHARGE_CYCLES_PER_DAY,
     DEFAULT_MAX_CHARGE_POWER_W,
@@ -72,12 +78,15 @@ from .const import (
     STORAGE_VERSION,
 )
 from .core.live_metering import LiveMeteringTracker
+from .core.load_profile import AdaptiveLoadProfile
 from .core.models import (
     BatteryCommand,
     BatteryStatus,
     ControlAction,
     ControllerConfig,
     DischargeMode,
+    ManualOverrideMode,
+    ManualOverrideState,
     OptimizationContext,
     OptimizationPlan,
     PriceSlot,
@@ -117,6 +126,9 @@ class CoordinatorData:
     shelly_emulator_status: ShellyEmulatorStatus = field(
         default_factory=ShellyEmulatorStatus
     )
+    load_profile: AdaptiveLoadProfile = field(default_factory=AdaptiveLoadProfile)
+    manual_override: ManualOverrideState = field(default_factory=ManualOverrideState)
+    active_roi: dict[str, Any] = field(default_factory=dict)
     prices: list[PriceSlot] = field(default_factory=list)
     grid_power_w: float | None = None
     grid_power_source: str = "none"
@@ -158,6 +170,9 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._poll_interval = max(
             15, int(self._get_setting(CONF_POLL_INTERVAL_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS))
         )
+        self._grid_power_entity = str(
+            self._get_setting(CONF_GRID_POWER_ENTITY, "") or ""
+        ).strip()
         self._pulse_host = normalize_pulse_host(
             str(self._get_setting(CONF_PULSE_HOST, "") or "")
         )
@@ -206,13 +221,20 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 node_id=self._pulse_node_id,
             )
         )
+        # Preserve exact v1.0.0 device seed when Pulse is configured so paired batteries stay bound
+        emulator_seed = (
+            f"{entry.entry_id}:{self._pulse_host}:{self._pulse_node_id}"
+            if self._pulse_host
+            else f"{entry.entry_id}:ha:{self._grid_power_entity}"
+        )
         self.shelly_emulator: ShellyPro3EmUdpEmulator = (
             shelly_emulator
             if shelly_emulator is not None
             else create_pulse_backed_shelly_emulator(
                 pulse_client=self.pulse_client,
+                fallback_power_reader=self._read_grid_power_w,
                 ports=self._shelly_emulator_ports,
-                device_seed=f"{entry.entry_id}:{self._pulse_host}:{self._pulse_node_id}",
+                device_seed=emulator_seed,
                 power_offset_w=float(
                     self._get_setting(
                         CONF_SHELLY_EMULATOR_POWER_OFFSET_W,
@@ -235,6 +257,10 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.live_tracker = SavingsTracker()
         self.live_metering = LiveMeteringTracker(self.live_tracker)
 
+        # Self-learning weekday/weekend 24h load profile & manual control override
+        self.load_profile = AdaptiveLoadProfile()
+        self.manual_override = ManualOverrideState()
+
         # Persistent chronological log of ON/OFF switching transitions (newest first)
         self.switch_history: list[SwitchingEvent] = []
         self._last_recorded_action: ControlAction | None = None
@@ -254,6 +280,13 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
     def pulse_enabled(self) -> bool:
         """Return True when a local Tibber Pulse Bridge is configured."""
         return self.pulse_client.configured
+
+    @property
+    def shelly_emulator_available(self) -> bool:
+        """Return True when either Tibber Pulse Local or an HA grid power entity can feed the emulator."""
+        return self.pulse_enabled or bool(
+            str(self._get_setting(CONF_GRID_POWER_ENTITY, "") or "").strip()
+        )
 
     @property
     def shelly_emulator_enabled(self) -> bool:
@@ -329,6 +362,19 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             controller_enabled=bool(
                 self._get_setting(CONF_CONTROLLER_ENABLED, DEFAULT_CONTROLLER_ENABLED)
             ),
+            adaptive_load_profile=bool(
+                self._get_setting(CONF_ADAPTIVE_LOAD_PROFILE, DEFAULT_ADAPTIVE_LOAD_PROFILE)
+            ),
+            battery_purchase_price_eur=float(
+                self._get_setting(
+                    CONF_BATTERY_PURCHASE_PRICE_EUR, DEFAULT_BATTERY_PURCHASE_PRICE_EUR
+                )
+            ),
+            manual_override_timeout_hours=float(
+                self._get_setting(
+                    CONF_MANUAL_OVERRIDE_TIMEOUT_HOURS, DEFAULT_MANUAL_OVERRIDE_TIMEOUT_HOURS
+                )
+            ),
         ).sanitized()
 
     def reload_runtime_config(self) -> None:
@@ -347,7 +393,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 self.sim_tracker.state.last_power_w = 0.0
 
     def needs_reload_for_options(self, entry: ConfigEntry) -> bool:
-        """Return True if transport/polling/Pulse/UDP-port parameters changed and require a full reload."""
+        """Return True if transport/polling/Pulse/grid-sensor/UDP-port parameters changed and require a full reload."""
         new_host = str(
             entry.options.get(CONF_MARSTEK_HOST, entry.data.get(CONF_MARSTEK_HOST, "")) or ""
         ).strip()
@@ -365,6 +411,12 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 )
             ),
         )
+        new_grid_entity = str(
+            entry.options.get(
+                CONF_GRID_POWER_ENTITY, entry.data.get(CONF_GRID_POWER_ENTITY, "")
+            )
+            or ""
+        ).strip()
         new_pulse_host = normalize_pulse_host(
             str(entry.options.get(CONF_PULSE_HOST, entry.data.get(CONF_PULSE_HOST, "")) or "")
         )
@@ -405,6 +457,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             new_host != self._host
             or new_port != self._port
             or new_poll != self._poll_interval
+            or bool(new_grid_entity) != bool(self._grid_power_entity)
             or new_pulse_host != self._pulse_host
             or new_pulse_token != self._pulse_api_token
             or new_pulse_password != self._pulse_password
@@ -477,7 +530,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             )
             self.shelly_emulator.set_power_offset_w(offset_w)
 
-            should_run = self.pulse_enabled and self.shelly_emulator_enabled
+            should_run = self.shelly_emulator_available and self.shelly_emulator_enabled
             if should_run and not self.shelly_emulator.running:
                 try:
                     await self.shelly_emulator.start()
@@ -500,7 +553,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 await self.shelly_emulator.stop()
 
     async def async_initialize(self) -> None:
-        """Restore persisted simulation, live savings and switching history from HA storage."""
+        """Restore persisted simulation, live savings, load profile, override, and history."""
         stored = await self._store.async_load()
         if isinstance(stored, dict):
             if stored.get("schema") == 2:
@@ -508,6 +561,13 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     self.sim_tracker.state = SavingsState.from_dict(stored["simulation"])
                 if isinstance(stored.get("live"), dict):
                     self.live_tracker.state = SavingsState.from_dict(stored["live"])
+                if isinstance(stored.get("load_profile"), dict):
+                    self.load_profile = AdaptiveLoadProfile.from_dict(stored["load_profile"])
+                    self.load_profile.pause()
+                if isinstance(stored.get("manual_override"), dict):
+                    self.manual_override = ManualOverrideState.from_dict(
+                        stored["manual_override"]
+                    )
                 raw_history = stored.get("switch_history")
                 if isinstance(raw_history, list):
                     restored_events: list[SwitchingEvent] = []
@@ -536,7 +596,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self.sim_tracker.state.soc_pct = max(0.0, min(100.0, initial_soc))
 
     async def async_persist_state(self, *, force: bool = False) -> None:
-        """Persist simulation, live accounting and switching history to HA storage."""
+        """Persist simulation, live accounting, load profile, override, and history."""
         now_mono = time.monotonic()
         if not force and (now_mono - self._last_persist_monotonic) < _PERSIST_INTERVAL_SECONDS:
             return
@@ -545,6 +605,8 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             "simulation": self.sim_tracker.state.to_dict(),
             "live": self.live_tracker.state.to_dict(),
             "switch_history": [ev.to_dict() for ev in self.switch_history[:MAX_SWITCH_HISTORY]],
+            "load_profile": self.load_profile.to_dict(),
+            "manual_override": self.manual_override.to_dict(),
         }
         await self._store.async_save(payload)
         self._last_persist_monotonic = now_mono
@@ -557,6 +619,26 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.reload_runtime_config()
         if key in (CONF_SHELLY_EMULATOR_ENABLED, CONF_SHELLY_EMULATOR_POWER_OFFSET_W):
             await self.async_sync_shelly_emulator()
+        await self.async_request_refresh()
+
+    async def async_set_manual_override(self, mode: ManualOverrideMode) -> None:
+        """Activate or clear a manual control override with optional auto-reset timer."""
+        now = dt_util.now()
+        if mode == ManualOverrideMode.AUTO:
+            self.manual_override = ManualOverrideState(
+                mode=ManualOverrideMode.AUTO, expires_at=None
+            )
+        else:
+            timeout_h = self.runtime_config.manual_override_timeout_hours
+            expires_at = now + timedelta(hours=timeout_h) if timeout_h > 0.0 else None
+            self.manual_override = ManualOverrideState(mode=mode, expires_at=expires_at)
+
+        # Allow immediate command execution when the user explicitly toggles an override
+        reset_fn = getattr(self.battery_driver, "reset_live_state", None)
+        if callable(reset_fn):
+            reset_fn()
+
+        await self.async_persist_state(force=True)
         await self.async_request_refresh()
 
     async def async_force_refresh_prices(self) -> None:
@@ -693,6 +775,16 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         pulse_status = await self.pulse_client.async_get_status()
         grid_power_w, grid_power_source = self._resolve_grid_power_w(pulse_status)
 
+        # Learn actual household consumption separately for weekday vs. weekend
+        if grid_power_w is not None:
+            if battery_status.available and battery_status.power_w is not None:
+                house_load_w = max(0.0, float(grid_power_w) - float(battery_status.power_w))
+            else:
+                house_load_w = max(0.0, float(grid_power_w))
+            self.load_profile.observe(now=now, house_load_w=house_load_w)
+        else:
+            self.load_profile.pause()
+
         current_price_slot = next((s for s in prices if s.contains(now)), None)
         ref_price = (
             current_price_slot.total
@@ -727,7 +819,15 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             cycles_used_today = self.sim_tracker.state.daily_charge_cycles
             currently_charging = self.sim_tracker.state.in_charge_cycle
 
+        load_forecast = (
+            self.load_profile.build_forecast_for_slots(
+                prices, daily_consumption_kwh=cfg.daily_consumption_kwh
+            )
+            if cfg.adaptive_load_profile and self.load_profile.has_learned_data and prices
+            else None
+        )
         context = OptimizationContext(
+            load_forecast_w_by_slot=load_forecast,
             current_grid_power_w=grid_power_w,
             charge_cycles_used_today=cycles_used_today,
             currently_charging=currently_charging,
@@ -741,6 +841,19 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             context=context,
         )
 
+        # Apply manual override (if active) while preserving SoC safety limits and dry-run guard
+        override_expired = self.manual_override.clear_if_expired(now)
+        if self.manual_override.is_active(now):
+            overridden_action, overridden_reason = self.manual_override.resolve_action(
+                planned_action=plan.current_action,
+                planned_reason=plan.current_reason,
+                now=now,
+                current_soc_pct=planning_soc,
+                config=cfg,
+            )
+            plan.current_action = overridden_action
+            plan.current_reason = overridden_reason
+
         # Step digital twin only in simulation mode
         if cfg.simulation_mode:
             self.simulator.step(
@@ -752,8 +865,14 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             )
 
         last_command: BatteryCommand | None = None
+        default_emulator_source = (
+            "tibber_pulse_local"
+            if self.pulse_enabled
+            else ("ha_entity" if self.shelly_emulator_available else "none")
+        )
         shelly_emulator_status = self.shelly_emulator.get_status(
-            enabled=self.pulse_enabled and self.shelly_emulator_enabled
+            enabled=self.shelly_emulator_available and self.shelly_emulator_enabled,
+            default_source=default_emulator_source,
         )
         last_error: str | None = (
             battery_status.last_error
@@ -780,7 +899,15 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             soc_pct=planning_soc,
             reason=plan.current_reason,
         )
-        await self.async_persist_state(force=state_changed)
+        await self.async_persist_state(force=state_changed or override_expired)
+
+        active_savings_state = (
+            self.sim_tracker.state if cfg.simulation_mode else self.live_tracker.state
+        )
+        active_roi = active_savings_state.compute_roi(
+            now=now,
+            purchase_price_eur=cfg.battery_purchase_price_eur,
+        )
 
         resolution = getattr(self.price_provider, "last_resolution", "QUARTER_HOURLY")
         return CoordinatorData(
@@ -791,6 +918,12 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             config=cfg,
             pulse_status=pulse_status,
             shelly_emulator_status=shelly_emulator_status,
+            load_profile=self.load_profile,
+            manual_override=ManualOverrideState(
+                mode=self.manual_override.mode,
+                expires_at=self.manual_override.expires_at,
+            ),
+            active_roi=active_roi,
             prices=prices,
             grid_power_w=grid_power_w,
             grid_power_source=grid_power_source,

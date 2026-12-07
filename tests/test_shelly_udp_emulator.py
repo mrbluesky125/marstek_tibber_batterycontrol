@@ -273,7 +273,83 @@ def test_shelly_udp_emulator_coalesces_concurrent_polls_and_uses_live_cache() ->
             assert len(answered) == 1
             assert read_calls == 1
             assert answered[0]["result"]["total_act_power"] == pytest.approx(512.5)
+            assert emulator.get_status(enabled=True).source == "tibber_pulse_local"
         finally:
             await emulator.stop()
+
+    asyncio.run(_run())
+
+
+def test_shelly_udp_emulator_ha_entity_only_and_pulse_failover() -> None:
+    """Emulator works with any HA grid power entity alone and fails over when Pulse goes offline."""
+
+    async def _run() -> None:
+        # 1) Pure HA grid sensor mode (Pulse client unconfigured)
+        class _UnconfiguredPulse:
+            configured = False
+
+            async def async_get_live_reading(self, **kwargs: Any) -> PulseLocalStatus:
+                raise AssertionError("Should not poll Pulse when unconfigured")
+
+        ha_power = {"w": 640.0}
+        emu_ha = create_pulse_backed_shelly_emulator(
+            pulse_client=_UnconfiguredPulse(),
+            fallback_power_reader=lambda: ha_power["w"],
+            ports=(0,),
+            device_seed="ha-only-test",
+        )
+        emu_ha._bind_host = "127.0.0.1"
+        (port_ha,) = await emu_ha.start()
+        try:
+            reply = await _udp_rpc_call(
+                port_ha, {"id": 1, "method": "EM.GetStatus", "params": {"id": 0}}
+            )
+            assert reply["result"]["a_act_power"] == pytest.approx(640.001)
+            assert reply["result"]["total_act_power"] == pytest.approx(640.001)
+            st = emu_ha.get_status(enabled=True)
+            assert st.source == "ha_entity"
+            assert st.requests_served == 1
+        finally:
+            await emu_ha.stop()
+
+        # 2) Pulse primary with automatic failover to HA grid sensor when Pulse becomes unavailable
+        pulse_online = {"ok": True}
+
+        class _FlakyPulse:
+            configured = True
+
+            async def async_get_live_reading(self, **kwargs: Any) -> PulseLocalStatus:
+                if pulse_online["ok"]:
+                    return PulseLocalStatus(
+                        configured=True,
+                        available=True,
+                        total_power_w=300.0,
+                        protocol="sml",
+                    )
+                return PulseLocalStatus(configured=True, available=False, last_error="timeout")
+
+        emu_failover = create_pulse_backed_shelly_emulator(
+            pulse_client=_FlakyPulse(),
+            fallback_power_reader=lambda: 925.5,
+            ports=(0,),
+            device_seed="failover-test",
+        )
+        emu_failover._bind_host = "127.0.0.1"
+        (port_fo,) = await emu_failover.start()
+        try:
+            r1 = await _udp_rpc_call(
+                port_fo, {"id": 1, "method": "EM.GetStatus", "params": {"id": 0}}
+            )
+            assert r1["result"]["total_act_power"] == pytest.approx(300.001)
+            assert emu_failover.get_status(enabled=True).source == "tibber_pulse_local"
+
+            pulse_online["ok"] = False
+            r2 = await _udp_rpc_call(
+                port_fo, {"id": 2, "method": "EM.GetStatus", "params": {"id": 0}}
+            )
+            assert r2["result"]["total_act_power"] == pytest.approx(925.5)
+            assert emu_failover.get_status(enabled=True).source == "ha_entity"
+        finally:
+            await emu_failover.stop()
 
     asyncio.run(_run())

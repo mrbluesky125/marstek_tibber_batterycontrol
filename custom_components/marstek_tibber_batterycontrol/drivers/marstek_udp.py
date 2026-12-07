@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import socket
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from ..const import (
     DEFAULT_MARSTEK_PORT,
+    MARSTEK_DISCOVERY_TIMEOUT_SECONDS,
     MARSTEK_MIN_SET_MODE_INTERVAL_SECONDS,
     MARSTEK_PASSIVE_CD_TIME_SECONDS,
     MARSTEK_UDP_TIMEOUT_SECONDS,
@@ -24,6 +27,27 @@ from ..core.models import (
 from .base import BatteryDriverError
 
 _LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredMarstekDevice:
+    """Marstek battery discovered on the local network via UDP broadcast."""
+
+    host: str
+    port: int = DEFAULT_MARSTEK_PORT
+    device: str = "Marstek"
+    firmware: str | None = None
+    ble_mac: str | None = None
+    wifi_mac: str | None = None
+    wifi_name: str | None = None
+
+    @property
+    def display_label(self) -> str:
+        """Return a concise label for the Home Assistant config flow dropdown."""
+        parts = [self.device or "Marstek"]
+        if self.firmware:
+            parts.append(f"FW {self.firmware}")
+        return f"{' · '.join(parts)} ({self.host})"
 
 
 class _SingleReplyUdpProtocol(asyncio.DatagramProtocol):
@@ -44,6 +68,110 @@ class _SingleReplyUdpProtocol(asyncio.DatagramProtocol):
     def error_received(self, exc: Exception) -> None:
         if not self.future.done():
             self.future.set_exception(exc)
+
+
+class _DiscoveryUdpProtocol(asyncio.DatagramProtocol):
+    """Collects Marstek.GetDevice broadcast replies on the local LAN."""
+
+    def __init__(self, default_port: int) -> None:
+        self._default_port = default_port
+        self.devices_by_host: dict[str, DiscoveredMarstekDevice] = {}
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        try:
+            payload = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return
+        if not isinstance(payload, dict):
+            return
+
+        # Ignore echoed broadcast requests (which contain "method" and no "result")
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            return
+
+        host = str(result.get("ip") or "").strip() or addr[0]
+        if not host:
+            return
+
+        device_name = str(result.get("device") or "Marstek").strip() or "Marstek"
+        ver_raw = result.get("ver")
+        firmware = str(ver_raw).strip() if ver_raw is not None and str(ver_raw).strip() else None
+        ble_mac = str(result.get("ble_mac") or "").strip() or None
+        wifi_mac = str(result.get("wifi_mac") or "").strip() or None
+        wifi_name = str(result.get("wifi_name") or "").strip() or None
+
+        self.devices_by_host[host] = DiscoveredMarstekDevice(
+            host=host,
+            port=self._default_port,
+            device=device_name,
+            firmware=firmware,
+            ble_mac=ble_mac,
+            wifi_mac=wifi_mac,
+            wifi_name=wifi_name,
+        )
+
+
+async def async_discover_marstek_devices(
+    *,
+    port: int = DEFAULT_MARSTEK_PORT,
+    timeout_s: float = MARSTEK_DISCOVERY_TIMEOUT_SECONDS,
+    broadcast_addr: str = "255.255.255.255",
+    bind_host: str = "0.0.0.0",
+    local_port: int = 0,
+) -> list[DiscoveredMarstekDevice]:
+    """Broadcast ``Marstek.GetDevice`` over UDP to discover local Marstek batteries.
+
+    Returns a deduplicated list sorted by IP address. Network errors are caught
+    silently so setup still succeeds in restricted/containerized networks.
+    """
+    probe = json.dumps(
+        {"id": 1, "method": "Marstek.GetDevice", "params": {"ble_mac": "0"}},
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    loop = asyncio.get_running_loop()
+    protocol = _DiscoveryUdpProtocol(default_port=int(port))
+    sock: socket.socket | None = None
+    transport: asyncio.DatagramTransport | None = None
+
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.setblocking(False)
+        sock.bind((bind_host, int(local_port)))
+
+        transport, _ = await loop.create_datagram_endpoint(
+            lambda: protocol,
+            sock=sock,
+        )
+        sock = None  # owned by transport now
+
+        total_wait = max(0.1, float(timeout_s))
+        first_wait = min(0.5, total_wait * 0.4)
+        remaining_wait = max(0.0, total_wait - first_wait)
+
+        transport.sendto(probe, (broadcast_addr, int(port)))
+        await asyncio.sleep(first_wait)
+        # Send a second probe because Wi-Fi UDP broadcast frames can be missed once
+        transport.sendto(probe, (broadcast_addr, int(port)))
+        if remaining_wait > 0:
+            await asyncio.sleep(remaining_wait)
+    except OSError as err:
+        _LOGGER.debug(
+            "Marstek UDP LAN discovery skipped/failed (%s:%s): %s",
+            broadcast_addr,
+            port,
+            err,
+        )
+    finally:
+        if transport is not None:
+            transport.close()
+        elif sock is not None:
+            sock.close()
+
+    return sorted(protocol.devices_by_host.values(), key=lambda d: d.host)
 
 
 class MarstekUdpDriver:

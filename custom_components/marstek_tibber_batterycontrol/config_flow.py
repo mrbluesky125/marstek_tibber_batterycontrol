@@ -25,13 +25,16 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
+    CONF_ADAPTIVE_LOAD_PROFILE,
     CONF_ASSUMED_DISCHARGE_LOAD_W,
+    CONF_BATTERY_PURCHASE_PRICE_EUR,
     CONF_CAPACITY_KWH,
     CONF_CYCLE_COST_EUR_KWH,
     CONF_DAILY_CONSUMPTION_KWH,
     CONF_DISCHARGE_MODE,
     CONF_GRID_POWER_ENTITY,
     CONF_INITIAL_SIM_SOC_PCT,
+    CONF_MANUAL_OVERRIDE_TIMEOUT_HOURS,
     CONF_MARSTEK_HOST,
     CONF_MARSTEK_PORT,
     CONF_MAX_CHARGE_CYCLES_PER_DAY,
@@ -53,12 +56,15 @@ from .const import (
     CONF_TIBBER_HOME_ID,
     CONF_TIBBER_HOME_NAME,
     CONF_TIBBER_TOKEN,
+    DEFAULT_ADAPTIVE_LOAD_PROFILE,
     DEFAULT_ASSUMED_DISCHARGE_LOAD_W,
+    DEFAULT_BATTERY_PURCHASE_PRICE_EUR,
     DEFAULT_CAPACITY_KWH,
     DEFAULT_CYCLE_COST_EUR_KWH,
     DEFAULT_DAILY_CONSUMPTION_KWH,
     DEFAULT_DISCHARGE_MODE,
     DEFAULT_INITIAL_SIM_SOC_PCT,
+    DEFAULT_MANUAL_OVERRIDE_TIMEOUT_HOURS,
     DEFAULT_MARSTEK_PORT,
     DEFAULT_MAX_CHARGE_CYCLES_PER_DAY,
     DEFAULT_MAX_CHARGE_POWER_W,
@@ -74,9 +80,14 @@ from .const import (
     DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
     DEFAULT_SIMULATION_MODE,
     DOMAIN,
+    MARSTEK_DISCOVERY_TIMEOUT_SECONDS,
 )
 from .drivers.base import BatteryDriverError
-from .drivers.marstek_udp import MarstekUdpDriver
+from .drivers.marstek_udp import (
+    DiscoveredMarstekDevice,
+    MarstekUdpDriver,
+    async_discover_marstek_devices,
+)
 from .providers.base import (
     PriceHome,
     PriceProviderAuthError,
@@ -143,6 +154,8 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
         """Initialize temporary flow state."""
         self._user_input: dict[str, Any] = {}
         self._homes: list[PriceHome] = []
+        self._discovered_devices: list[DiscoveredMarstekDevice] = []
+        self._discovery_done: bool = False
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -150,11 +163,17 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle the initial configuration step."""
         errors: dict[str, str] = {}
 
+        if user_input is None and not self._discovery_done:
+            self._discovered_devices = await async_discover_marstek_devices(
+                timeout_s=MARSTEK_DISCOVERY_TIMEOUT_SECONDS
+            )
+            self._discovery_done = True
+
         if user_input is not None:
             token = str(user_input[CONF_TIBBER_TOKEN]).strip()
             host = str(user_input.get(CONF_MARSTEK_HOST, "") or "").strip()
             port = int(user_input.get(CONF_MARSTEK_PORT, DEFAULT_MARSTEK_PORT))
-            grid_entity = user_input.get(CONF_GRID_POWER_ENTITY) or ""
+            grid_entity = str(user_input.get(CONF_GRID_POWER_ENTITY) or "").strip()
             pulse_host = normalize_pulse_host(str(user_input.get(CONF_PULSE_HOST, "") or ""))
             pulse_api_token = str(user_input.get(CONF_PULSE_API_TOKEN, "") or "").strip()
             pulse_password = str(user_input.get(CONF_PULSE_PASSWORD, "") or "").strip()
@@ -178,7 +197,7 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
                 if not homes:
                     errors["base"] = "no_tibber_homes"
 
-            # Optional reachability check if user entered a Marstek IP
+            # Optional reachability check if user entered/selected a Marstek IP
             if not errors and host:
                 driver = MarstekUdpDriver(host=host, port=port, timeout_s=3.0)
                 try:
@@ -214,26 +233,49 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_TIBBER_TOKEN: token,
                     CONF_MARSTEK_HOST: host,
                     CONF_MARSTEK_PORT: port,
-                    CONF_GRID_POWER_ENTITY: str(grid_entity) if grid_entity else "",
+                    CONF_GRID_POWER_ENTITY: grid_entity,
                     CONF_PULSE_HOST: pulse_host,
                     CONF_PULSE_API_TOKEN: pulse_api_token,
                     CONF_PULSE_PASSWORD: pulse_password,
                     CONF_PULSE_NODE_ID: pulse_node_id,
-                    CONF_SHELLY_EMULATOR_ENABLED: shelly_emulator_enabled and bool(pulse_host),
+                    CONF_SHELLY_EMULATOR_ENABLED: shelly_emulator_enabled
+                    and bool(pulse_host or grid_entity),
                 }
                 self._homes = homes
                 if len(homes) == 1:
                     return await self._async_create_entry_for_home(homes[0])
                 return await self.async_step_select_home()
 
+        if self._discovered_devices:
+            marstek_options = [
+                {"value": dev.host, "label": dev.display_label}
+                for dev in self._discovered_devices
+            ]
+            marstek_options.append(
+                {"value": "", "label": "None (Offline simulation / enter IP manually)"}
+            )
+            marstek_host_selector: Any = SelectSelector(
+                SelectSelectorConfig(
+                    options=marstek_options,
+                    mode=SelectSelectorMode.DROPDOWN,
+                    custom_value=True,
+                )
+            )
+            default_marstek_host = self._discovered_devices[0].host
+        else:
+            marstek_host_selector = TextSelector(
+                TextSelectorConfig(type=TextSelectorType.TEXT)
+            )
+            default_marstek_host = ""
+
         schema = vol.Schema(
             {
                 vol.Required(CONF_TIBBER_TOKEN): TextSelector(
                     TextSelectorConfig(type=TextSelectorType.PASSWORD)
                 ),
-                vol.Optional(CONF_MARSTEK_HOST, default=""): TextSelector(
-                    TextSelectorConfig(type=TextSelectorType.TEXT)
-                ),
+                vol.Optional(
+                    CONF_MARSTEK_HOST, default=default_marstek_host
+                ): marstek_host_selector,
                 vol.Optional(
                     CONF_MARSTEK_PORT, default=DEFAULT_MARSTEK_PORT
                 ): NumberSelector(
@@ -321,6 +363,9 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
                 CONF_SHELLY_EMULATOR_ENABLED: initial_emulator_enabled,
                 CONF_SHELLY_EMULATOR_PORTS: DEFAULT_SHELLY_EMULATOR_PORTS,
                 CONF_SHELLY_EMULATOR_POWER_OFFSET_W: DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
+                CONF_ADAPTIVE_LOAD_PROFILE: DEFAULT_ADAPTIVE_LOAD_PROFILE,
+                CONF_MANUAL_OVERRIDE_TIMEOUT_HOURS: DEFAULT_MANUAL_OVERRIDE_TIMEOUT_HOURS,
+                CONF_BATTERY_PURCHASE_PRICE_EUR: DEFAULT_BATTERY_PURCHASE_PRICE_EUR,
                 CONF_CAPACITY_KWH: DEFAULT_CAPACITY_KWH,
                 CONF_DAILY_CONSUMPTION_KWH: DEFAULT_DAILY_CONSUMPTION_KWH,
                 CONF_MAX_CHARGE_CYCLES_PER_DAY: DEFAULT_MAX_CHARGE_CYCLES_PER_DAY,
@@ -397,6 +442,27 @@ class MarstekTibberOptionsFlow(OptionsFlow):
                     CONF_SHELLY_EMULATOR_POWER_OFFSET_W,
                     DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
                 )
+            )
+            merged[CONF_ADAPTIVE_LOAD_PROFILE] = bool(
+                merged.get(CONF_ADAPTIVE_LOAD_PROFILE, DEFAULT_ADAPTIVE_LOAD_PROFILE)
+            )
+            merged[CONF_MANUAL_OVERRIDE_TIMEOUT_HOURS] = max(
+                0.0,
+                float(
+                    merged.get(
+                        CONF_MANUAL_OVERRIDE_TIMEOUT_HOURS,
+                        DEFAULT_MANUAL_OVERRIDE_TIMEOUT_HOURS,
+                    )
+                ),
+            )
+            merged[CONF_BATTERY_PURCHASE_PRICE_EUR] = max(
+                0.0,
+                float(
+                    merged.get(
+                        CONF_BATTERY_PURCHASE_PRICE_EUR,
+                        DEFAULT_BATTERY_PURCHASE_PRICE_EUR,
+                    )
+                ),
             )
 
             merged[CONF_MAX_CHARGE_CYCLES_PER_DAY] = int(
@@ -521,6 +587,40 @@ class MarstekTibberOptionsFlow(OptionsFlow):
                 ): NumberSelector(
                     NumberSelectorConfig(
                         min=-500, max=500, step=5, unit_of_measurement="W", mode=NumberSelectorMode.BOX
+                    )
+                ),
+                vol.Required(
+                    CONF_ADAPTIVE_LOAD_PROFILE,
+                    default=bool(
+                        self._current(
+                            CONF_ADAPTIVE_LOAD_PROFILE, DEFAULT_ADAPTIVE_LOAD_PROFILE
+                        )
+                    ),
+                ): BooleanSelector(),
+                vol.Required(
+                    CONF_MANUAL_OVERRIDE_TIMEOUT_HOURS,
+                    default=float(
+                        self._current(
+                            CONF_MANUAL_OVERRIDE_TIMEOUT_HOURS,
+                            DEFAULT_MANUAL_OVERRIDE_TIMEOUT_HOURS,
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0.0, max=24.0, step=0.5, unit_of_measurement="h", mode=NumberSelectorMode.BOX
+                    )
+                ),
+                vol.Required(
+                    CONF_BATTERY_PURCHASE_PRICE_EUR,
+                    default=float(
+                        self._current(
+                            CONF_BATTERY_PURCHASE_PRICE_EUR,
+                            DEFAULT_BATTERY_PURCHASE_PRICE_EUR,
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0.0, max=25000.0, step=50.0, unit_of_measurement="EUR", mode=NumberSelectorMode.BOX
                     )
                 ),
                 vol.Required(

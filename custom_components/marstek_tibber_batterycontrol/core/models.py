@@ -24,6 +24,116 @@ class DischargeMode(StrEnum):
     PASSIVE_POWER = "passive_power"
 
 
+class ManualOverrideMode(StrEnum):
+    """Manual override mode superseding the optimizer until auto-reset or manual clear."""
+
+    AUTO = "auto"
+    FORCE_CHARGE = "force_charge"
+    FORCE_HOLD = "force_hold"
+    FORCE_DISCHARGE = "force_discharge"
+
+
+@dataclass(slots=True)
+class ManualOverrideState:
+    """Active manual override superseding the automatic optimizer until expiry or reset."""
+
+    mode: ManualOverrideMode = ManualOverrideMode.AUTO
+    expires_at: datetime | None = None
+
+    def is_active(self, now: datetime) -> bool:
+        """Return True when a non-AUTO override is currently active."""
+        if self.mode == ManualOverrideMode.AUTO:
+            return False
+        return self.expires_at is None or now < self.expires_at
+
+    def clear_if_expired(self, now: datetime) -> bool:
+        """Reset mode back to AUTO once ``expires_at`` has passed. Returns True if cleared."""
+        if (
+            self.mode != ManualOverrideMode.AUTO
+            and self.expires_at is not None
+            and now >= self.expires_at
+        ):
+            self.mode = ManualOverrideMode.AUTO
+            self.expires_at = None
+            return True
+        return False
+
+    def remaining_minutes(self, now: datetime) -> float | None:
+        """Return remaining minutes until auto-reset, or None if AUTO or indefinite."""
+        if not self.is_active(now) or self.expires_at is None:
+            return None
+        seconds = max(0.0, (self.expires_at - now).total_seconds())
+        return round(seconds / 60.0, 1)
+
+    def resolve_action(
+        self,
+        *,
+        planned_action: ControlAction,
+        planned_reason: str,
+        now: datetime,
+        current_soc_pct: float,
+        config: ControllerConfig,
+    ) -> tuple[ControlAction, str]:
+        """Apply active manual override with SoC safety bounds on top of the planned action."""
+        if not config.controller_enabled:
+            return ControlAction.IDLE, planned_reason
+
+        if not self.is_active(now):
+            return planned_action, planned_reason
+
+        cfg = config.sanitized()
+        rem = self.remaining_minutes(now)
+        suffix = f" ({rem:.0f} min remaining)" if rem is not None else " (no auto-reset)"
+
+        if self.mode == ManualOverrideMode.FORCE_CHARGE:
+            if current_soc_pct >= cfg.max_soc_pct - 0.1:
+                return (
+                    ControlAction.HOLD,
+                    f"Manual override (Force Charge) paused at Max SoC {cfg.max_soc_pct:.0f}%{suffix}",
+                )
+            return ControlAction.CHARGE, f"Manual override: Force Charge{suffix}"
+
+        if self.mode == ManualOverrideMode.FORCE_HOLD:
+            return ControlAction.HOLD, f"Manual override: Force Hold{suffix}"
+
+        if self.mode == ManualOverrideMode.FORCE_DISCHARGE:
+            if current_soc_pct <= cfg.min_soc_pct + 0.1:
+                return (
+                    ControlAction.HOLD,
+                    f"Manual override (Force Discharge) paused at Min SoC {cfg.min_soc_pct:.0f}%{suffix}",
+                )
+            return ControlAction.DISCHARGE, f"Manual override: Force Discharge{suffix}"
+
+        return planned_action, planned_reason
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize manual override state for persistent HA storage."""
+        return {
+            "mode": self.mode.value,
+            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ManualOverrideState:
+        """Restore manual override state safely from persistent HA storage."""
+        raw_mode = str(data.get("mode", ManualOverrideMode.AUTO.value))
+        try:
+            mode = ManualOverrideMode(raw_mode)
+        except ValueError:
+            mode = ManualOverrideMode.AUTO
+
+        raw_exp = data.get("expires_at")
+        expires_at: datetime | None = None
+        if isinstance(raw_exp, str):
+            try:
+                expires_at = datetime.fromisoformat(raw_exp)
+            except ValueError:
+                expires_at = None
+        if mode == ManualOverrideMode.AUTO:
+            expires_at = None
+        return cls(mode=mode, expires_at=expires_at)
+
+
 @dataclass(frozen=True, slots=True)
 class PriceSlot:
     """Single electricity price interval (typically 15 min or 60 min)."""
@@ -113,6 +223,7 @@ class ShellyEmulatorStatus:
 
     enabled: bool = False
     running: bool = False
+    source: str = "none"
     device_id: str = ""
     mac_address: str = ""
     bound_ports: tuple[int, ...] = ()
@@ -145,6 +256,9 @@ class ControllerConfig:
     discharge_mode: DischargeMode = DischargeMode.AUTO_SELF_CONSUMPTION
     simulation_mode: bool = True
     controller_enabled: bool = True
+    adaptive_load_profile: bool = True
+    battery_purchase_price_eur: float = 0.0
+    manual_override_timeout_hours: float = 2.0
 
     def sanitized(self) -> ControllerConfig:
         """Return a copy with safe bounded numerical values."""
@@ -166,6 +280,13 @@ class ControllerConfig:
             discharge_mode=self.discharge_mode,
             simulation_mode=bool(self.simulation_mode),
             controller_enabled=bool(self.controller_enabled),
+            adaptive_load_profile=bool(self.adaptive_load_profile),
+            battery_purchase_price_eur=max(
+                0.0, min(100000.0, float(self.battery_purchase_price_eur))
+            ),
+            manual_override_timeout_hours=max(
+                0.0, min(48.0, float(self.manual_override_timeout_hours))
+            ),
         )
 
 
@@ -337,18 +458,109 @@ class SavingsState:
     avg_stored_price_eur_kwh: float = 0.25
     last_power_w: float = 0.0
     daily_savings_eur: float = 0.0
+    monthly_savings_eur: float = 0.0
+    yearly_savings_eur: float = 0.0
     total_savings_eur: float = 0.0
     daily_charged_kwh: float = 0.0
     daily_discharged_kwh: float = 0.0
     total_charged_kwh: float = 0.0
     total_discharged_kwh: float = 0.0
+    daily_house_load_kwh: float = 0.0
+    total_house_load_kwh: float = 0.0
     daily_cost_without_battery_eur: float = 0.0
     daily_cost_with_battery_eur: float = 0.0
+    total_cost_without_battery_eur: float = 0.0
+    total_cost_with_battery_eur: float = 0.0
     daily_charge_cycles: int = 0
     in_charge_cycle: bool = False
     last_updated: datetime | None = None
     last_reset_date: str | None = None
+    last_reset_month: str | None = None
+    last_reset_year: str | None = None
+    first_recorded_at: datetime | None = None
     initialized_from_price: bool = False
+
+    @property
+    def effective_price_without_battery_eur_kwh(self) -> float | None:
+        """Cumulative load-weighted electricity price without the battery (EUR/kWh)."""
+        if self.total_house_load_kwh < 0.05:
+            return None
+        return self.total_cost_without_battery_eur / self.total_house_load_kwh
+
+    @property
+    def effective_price_with_battery_eur_kwh(self) -> float | None:
+        """Cumulative effective electricity price with battery savings accounted for (EUR/kWh).
+
+        Uses realized net savings against baseline house load cost so energy currently
+        sitting charged in the battery does not distort the effective tariff upward.
+        """
+        if self.total_house_load_kwh < 0.05:
+            return None
+        net_cost = self.total_cost_without_battery_eur - self.total_savings_eur
+        return net_cost / self.total_house_load_kwh
+
+    @property
+    def daily_price_without_battery_eur_kwh(self) -> float | None:
+        """Today's load-weighted electricity price without the battery (EUR/kWh)."""
+        if self.daily_house_load_kwh < 0.05:
+            return None
+        return self.daily_cost_without_battery_eur / self.daily_house_load_kwh
+
+    @property
+    def daily_price_with_battery_eur_kwh(self) -> float | None:
+        """Today's effective electricity price with battery savings accounted for (EUR/kWh)."""
+        if self.daily_house_load_kwh < 0.05:
+            return None
+        net_cost = self.daily_cost_without_battery_eur - self.daily_savings_eur
+        return net_cost / self.daily_house_load_kwh
+
+    def compute_roi(
+        self,
+        *,
+        now: datetime,
+        purchase_price_eur: float,
+    ) -> dict[str, Any]:
+        """Calculate ROI progress and estimated payback period from realized savings."""
+        elapsed_days = (
+            max(0.0, (now - self.first_recorded_at).total_seconds() / 86400.0)
+            if self.first_recorded_at is not None
+            else 0.0
+        )
+        annualized_savings_eur: float | None = (
+            round((self.total_savings_eur / elapsed_days) * 365.25, 2)
+            if elapsed_days >= 0.25
+            else None
+        )
+
+        price = max(0.0, float(purchase_price_eur))
+        if price <= 0.0:
+            return {
+                "purchase_price_eur": 0.0,
+                "elapsed_days": round(elapsed_days, 2),
+                "annualized_savings_eur": annualized_savings_eur,
+                "payback_years": None,
+                "remaining_payback_years": None,
+                "roi_progress_pct": None,
+                "remaining_eur": None,
+            }
+
+        roi_progress_pct = round(max(0.0, (self.total_savings_eur / price) * 100.0), 2)
+        remaining_eur = round(max(0.0, price - self.total_savings_eur), 2)
+        payback_years: float | None = None
+        remaining_payback_years: float | None = None
+        if annualized_savings_eur is not None and annualized_savings_eur > 0.01:
+            payback_years = round(price / annualized_savings_eur, 2)
+            remaining_payback_years = round(remaining_eur / annualized_savings_eur, 2)
+
+        return {
+            "purchase_price_eur": round(price, 2),
+            "elapsed_days": round(elapsed_days, 2),
+            "annualized_savings_eur": annualized_savings_eur,
+            "payback_years": payback_years,
+            "remaining_payback_years": remaining_payback_years,
+            "roi_progress_pct": roi_progress_pct,
+            "remaining_eur": remaining_eur,
+        }
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize state for Home Assistant persistent storage."""
@@ -357,47 +569,78 @@ class SavingsState:
             "avg_stored_price_eur_kwh": self.avg_stored_price_eur_kwh,
             "last_power_w": self.last_power_w,
             "daily_savings_eur": self.daily_savings_eur,
+            "monthly_savings_eur": self.monthly_savings_eur,
+            "yearly_savings_eur": self.yearly_savings_eur,
             "total_savings_eur": self.total_savings_eur,
             "daily_charged_kwh": self.daily_charged_kwh,
             "daily_discharged_kwh": self.daily_discharged_kwh,
             "total_charged_kwh": self.total_charged_kwh,
             "total_discharged_kwh": self.total_discharged_kwh,
+            "daily_house_load_kwh": self.daily_house_load_kwh,
+            "total_house_load_kwh": self.total_house_load_kwh,
             "daily_cost_without_battery_eur": self.daily_cost_without_battery_eur,
             "daily_cost_with_battery_eur": self.daily_cost_with_battery_eur,
+            "total_cost_without_battery_eur": self.total_cost_without_battery_eur,
+            "total_cost_with_battery_eur": self.total_cost_with_battery_eur,
             "daily_charge_cycles": self.daily_charge_cycles,
             "in_charge_cycle": self.in_charge_cycle,
             "last_updated": self.last_updated.isoformat() if self.last_updated else None,
             "last_reset_date": self.last_reset_date,
+            "last_reset_month": self.last_reset_month,
+            "last_reset_year": self.last_reset_year,
+            "first_recorded_at": (
+                self.first_recorded_at.isoformat() if self.first_recorded_at else None
+            ),
             "initialized_from_price": self.initialized_from_price,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SavingsState:
-        """Restore state from a stored dictionary."""
+        """Restore state from a stored dictionary (backward-compatible with v0.x/v1.0)."""
         last_updated_raw = data.get("last_updated")
         last_updated = (
             datetime.fromisoformat(last_updated_raw)
             if isinstance(last_updated_raw, str)
             else None
         )
+        first_recorded_raw = data.get("first_recorded_at")
+        first_recorded_at = (
+            datetime.fromisoformat(first_recorded_raw)
+            if isinstance(first_recorded_raw, str)
+            else None
+        )
+        daily_savings = float(data.get("daily_savings_eur", 0.0))
+        daily_cost_without = float(data.get("daily_cost_without_battery_eur", 0.0))
+        daily_cost_with = float(data.get("daily_cost_with_battery_eur", 0.0))
         return cls(
             soc_pct=float(data.get("soc_pct", 20.0)),
             avg_stored_price_eur_kwh=float(data.get("avg_stored_price_eur_kwh", 0.25)),
             last_power_w=float(data.get("last_power_w", 0.0)),
-            daily_savings_eur=float(data.get("daily_savings_eur", 0.0)),
+            daily_savings_eur=daily_savings,
+            monthly_savings_eur=float(data.get("monthly_savings_eur", daily_savings)),
+            yearly_savings_eur=float(data.get("yearly_savings_eur", daily_savings)),
             total_savings_eur=float(data.get("total_savings_eur", 0.0)),
             daily_charged_kwh=float(data.get("daily_charged_kwh", 0.0)),
             daily_discharged_kwh=float(data.get("daily_discharged_kwh", 0.0)),
             total_charged_kwh=float(data.get("total_charged_kwh", 0.0)),
             total_discharged_kwh=float(data.get("total_discharged_kwh", 0.0)),
-            daily_cost_without_battery_eur=float(
-                data.get("daily_cost_without_battery_eur", 0.0)
+            daily_house_load_kwh=float(data.get("daily_house_load_kwh", 0.0)),
+            total_house_load_kwh=float(data.get("total_house_load_kwh", 0.0)),
+            daily_cost_without_battery_eur=daily_cost_without,
+            daily_cost_with_battery_eur=daily_cost_with,
+            total_cost_without_battery_eur=float(
+                data.get("total_cost_without_battery_eur", daily_cost_without)
             ),
-            daily_cost_with_battery_eur=float(data.get("daily_cost_with_battery_eur", 0.0)),
+            total_cost_with_battery_eur=float(
+                data.get("total_cost_with_battery_eur", daily_cost_with)
+            ),
             daily_charge_cycles=int(data.get("daily_charge_cycles", 0)),
             in_charge_cycle=bool(data.get("in_charge_cycle", False)),
             last_updated=last_updated,
             last_reset_date=data.get("last_reset_date"),
+            last_reset_month=data.get("last_reset_month"),
+            last_reset_year=data.get("last_reset_year"),
+            first_recorded_at=first_recorded_at,
             initialized_from_price=bool(data.get("initialized_from_price", False)),
         )
 

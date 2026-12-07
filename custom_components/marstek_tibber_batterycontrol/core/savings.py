@@ -31,20 +31,38 @@ class SavingsTracker:
         self.state = state if state is not None else SavingsState()
 
     def ensure_daily_reset(self, now: datetime) -> None:
-        """Reset daily counters when a new local calendar day begins."""
+        """Reset daily, monthly, and yearly counters when new calendar periods begin."""
         day_key = now.date().isoformat()
+        month_key = now.strftime("%Y-%m")
+        year_key = str(now.year)
+
+        if self.state.first_recorded_at is None:
+            self.state.first_recorded_at = now
+
         if self.state.last_reset_date is None:
             self.state.last_reset_date = day_key
-            return
-        if self.state.last_reset_date != day_key:
+        elif self.state.last_reset_date != day_key:
             self.state.daily_savings_eur = 0.0
             self.state.daily_charged_kwh = 0.0
             self.state.daily_discharged_kwh = 0.0
+            self.state.daily_house_load_kwh = 0.0
             self.state.daily_cost_without_battery_eur = 0.0
             self.state.daily_cost_with_battery_eur = 0.0
             self.state.daily_charge_cycles = 0
             self.state.in_charge_cycle = False
             self.state.last_reset_date = day_key
+
+        if self.state.last_reset_month is None:
+            self.state.last_reset_month = month_key
+        elif self.state.last_reset_month != month_key:
+            self.state.monthly_savings_eur = 0.0
+            self.state.last_reset_month = month_key
+
+        if self.state.last_reset_year is None:
+            self.state.last_reset_year = year_key
+        elif self.state.last_reset_year != year_key:
+            self.state.yearly_savings_eur = 0.0
+            self.state.last_reset_year = year_key
 
     def update_charge_cycle_state(self, *, is_charging: bool) -> None:
         """Track discrete daily charge cycle starts (non-charging -> charging transition)."""
@@ -106,7 +124,7 @@ class SavingsTracker:
         ac_discharged_kwh: float,
         price_eur_kwh: float,
     ) -> float:
-        """Update realized EUR savings and energy counters after discharging.
+        """Update realized EUR savings (daily, monthly, yearly, total) and energy counters.
 
         Returns the realized net savings delta in EUR for this step.
         """
@@ -119,6 +137,8 @@ class SavingsTracker:
         self.state.daily_discharged_kwh += ac_discharged_kwh
         self.state.total_discharged_kwh += ac_discharged_kwh
         self.state.daily_savings_eur += savings_delta
+        self.state.monthly_savings_eur += savings_delta
+        self.state.yearly_savings_eur += savings_delta
         self.state.total_savings_eur += savings_delta
         return savings_delta
 
@@ -130,12 +150,17 @@ class SavingsTracker:
         ac_discharged_kwh: float,
         price_eur_kwh: float,
     ) -> None:
-        """Track daily grid cost comparison (without battery vs. with battery)."""
-        cost_without = max(0.0, house_load_kwh) * price_eur_kwh
-        net_grid_with_battery = max(0.0, house_load_kwh - ac_discharged_kwh) + ac_charged_kwh
+        """Track daily and cumulative grid cost comparison (without battery vs. with battery)."""
+        load_kwh = max(0.0, house_load_kwh)
+        cost_without = load_kwh * price_eur_kwh
+        net_grid_with_battery = max(0.0, load_kwh - ac_discharged_kwh) + ac_charged_kwh
         cost_with = net_grid_with_battery * price_eur_kwh
+        self.state.daily_house_load_kwh += load_kwh
+        self.state.total_house_load_kwh += load_kwh
         self.state.daily_cost_without_battery_eur += cost_without
         self.state.daily_cost_with_battery_eur += cost_with
+        self.state.total_cost_without_battery_eur += cost_without
+        self.state.total_cost_with_battery_eur += cost_with
 
     def reset(self, *, initial_soc_pct: float = 20.0, reference_price_eur_kwh: float | None = None, round_trip_efficiency: float = 0.80) -> None:
         """Reset all simulation and savings counters."""

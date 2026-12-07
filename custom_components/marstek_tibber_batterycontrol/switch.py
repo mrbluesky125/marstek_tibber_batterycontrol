@@ -42,7 +42,7 @@ SWITCH_DESCRIPTIONS: tuple[MarstekTibberSwitchDescription, ...] = (
     ),
 )
 
-PULSE_SWITCH_DESCRIPTIONS: tuple[MarstekTibberSwitchDescription, ...] = (
+EMULATOR_SWITCH_DESCRIPTIONS: tuple[MarstekTibberSwitchDescription, ...] = (
     MarstekTibberSwitchDescription(
         key="shelly_udp_emulator",
         translation_key="shelly_udp_emulator",
@@ -60,8 +60,8 @@ async def async_setup_entry(
     """Register switch entities for the config entry."""
     coordinator: MarstekTibberCoordinator = hass.data[DOMAIN][entry.entry_id]
     descriptions: list[MarstekTibberSwitchDescription] = list(SWITCH_DESCRIPTIONS)
-    if coordinator.pulse_enabled:
-        descriptions.extend(PULSE_SWITCH_DESCRIPTIONS)
+    if coordinator.shelly_emulator_available:
+        descriptions.extend(EMULATOR_SWITCH_DESCRIPTIONS)
     async_add_entities(
         MarstekTibberSwitch(coordinator, description)
         for description in descriptions
