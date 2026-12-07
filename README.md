@@ -6,7 +6,9 @@ The idea is simple: use the battery to smooth out fluctuating electricity prices
 
 ## Why this exists
 
-Honestly, this started out of frustration with Marstek's built-in AI mode. It is a cloud black box with a pretty awful implementation that regularly charges and discharges at the wrong times. Replacing it with a local, predictable schedule in Home Assistant where you can see the exact numbers and adjust every threshold turned out to be much simpler and far more reliable.
+I bought a home battery storage (special thanks to the government for preferring to build gas power plants instead of battery storage) and quickly found the whole integration setup pretty fiddly.
+
+On top of that, Marstek's built-in AI mode turned out to be a cloud black box with a pretty awful implementation that regularly charges and discharges at the wrong times. Putting everything into one local, predictable Home Assistant integration where you can see the exact numbers and adjust every threshold turned out to be much simpler and far more reliable.
 
 By default, the integration starts in **Simulation Mode (Dry-Run)**. As long as simulation mode is on, it never sends write commands to the battery. You can watch what it would do and check simulated EUR savings against your real household consumption before handing over live control.
 
