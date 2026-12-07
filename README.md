@@ -1,96 +1,74 @@
-# Marstek Tibber Battery Control (Home Assistant Custom Integration)
+# Marstek Tibber Battery Control
 
-Local, price-driven control and simulation for the **Marstek Venus E 3.0** home battery storage (5.12 kWh) using dynamic **Tibber** electricity prices and live smart meter telemetry via **Tibber Pulse Local** (direct LAN/Wi-Fi Bridge polling) and/or **Shelly 3EM**.
+A Home Assistant custom integration for running a home battery (built for the Marstek Venus E 3.0, 5.12 kWh) on a dynamic Tibber electricity tariff.
 
-> **Safe default:** The integration starts in **Simulation Mode (Dry-Run)** by default. While simulation mode is enabled, **no write commands are ever transmitted** to your battery. Instead, a built-in digital twin simulates charge/discharge behavior and real EUR savings using your live Tibber prices and measured household load.
+The idea is simple: use the battery to smooth out fluctuating electricity prices. Charge from the grid when Tibber prices are low or negative, sit idle in between, and discharge to cover household load when prices spike. Everything runs locally in one integration, so you don't have to stitch together separate Tibber Pulse bridges, Shelly emulators, and brittle YAML automations.
 
----
+## Why this exists
 
-## Features
+Honestly, this started out of frustration with Marstek's built-in AI mode. It is a cloud black box with a pretty awful implementation that regularly charges and discharges at the wrong times. Replacing it with a local, predictable schedule in Home Assistant where you can see the exact numbers and adjust every threshold turned out to be much simpler and far more reliable.
 
-- **HACS-compatible Home Assistant Custom Integration** with a full UI Config Flow & Options Flow (no YAML required) and bundled local Home Assistant brand icons (`brand/`).
-- **Tibber 15-Minute & Hourly Prices:** Fetches day-ahead prices for today and tomorrow directly from the Tibber GraphQL API (`QUARTER_HOURLY` with automatic fallback to `HOURLY`) and smart two-tier caching (automatically checking for tomorrow's prices after 13:00).
-- **Direct Local Tibber Pulse Bridge Support (Zero Cloud Dependency):**
-  - Polls your **Tibber Pulse Bridge** directly over the local network via HTTP (no WebSocket contention with other integrations, no external PyPI dependencies).
-  - Supports both **classic Bridge firmware** (`/data.json`, `/metrics.json`, Basic Auth `admin:<password>`) and **newer Bridge firmware ≥ 1794 / 2062** (`/node_data.json`, `/node_metrics.json`, Bearer API Token), with automatic firmware detection.
-  - Built-in pure-Python **SML 1.04** (with CRC-16/X.25 verification and transient buffer retry), **IEC 62056-21 / Logarex plaintext OBIS**, and **JSON** decoders.
-  - Exposes live **Total Grid Power (W)**, **Per-Phase Power L1/L2/L3 (W)**, **Phase Voltages L1/L2/L3 (V)**, **Phase Currents L1/L2/L3 (A)**, **Grid Frequency (Hz)**, **Total Grid Import & Export (kWh)**, plus diagnostic **Pulse Battery (%)**, **Signal Strength (dBm / LQI)**, and **Tibber Pulse Connected** status whenever a Pulse Bridge host is configured.
-  - Feeds live signed grid power directly into both `LiveMeteringTracker` and `BatterySimulator`, with automatic fallback to an optional Shelly 3EM / HA grid power entity.
-  - Local bridge protocol design inspired by [`marq24/ha-tibber-pulse-local`](https://github.com/marq24/ha-tibber-pulse-local).
-- **Built-In Shelly Pro 3EM UDP Emulator (Virtual Smart Meter for Marstek):**
-  - Re-serves live **Tibber Pulse Local** readings directly as a **virtual Shelly Pro 3EM** over local UDP JSON-RPC (`EM.GetStatus`, `EM1.GetStatus`, `EMData.GetStatus`, `Shelly.GetDeviceInfo`, `Shelly.GetStatus`, `EM.GetCTTypes`) on ports **`1010` and `2220`** simultaneously (configurable), plus best-effort mDNS (`_shelly._tcp.local.`) advertisement via Home Assistant's built-in Zeroconf.
-  - Uses a fast ~1.5 s single-flight live cache against the local Pulse Bridge and per-battery duplicate-poll coalescing so your **Marstek Venus E 3.0** can run smooth local **Zero-Feed Self-Consumption (`Auto` mode)** directly from your Tibber Pulse — without needing a physical Shelly Pro 3EM or extra CT clamps.
-  - Includes a live **Shelly 3EM UDP Emulator** switch, an optional configurable **power offset (W)**, and a diagnostic **Shelly 3EM Emulator Active** binary sensor showing bound ports, device ID, last polling battery IP, request counter, and last sent power.
-- **Economic & Causal Optimizer (`SpreadSlotStrategy`):**
-  - Solves the optimal 24–48 h schedule via dynamic programming, accounting for **battery storage size** (`capacity_kwh`, default 5.12 kWh), **average daily household consumption** (`daily_consumption_kwh` mapped to a realistic 24 h residential load profile), **round-trip efficiency** (default 80%), **battery cycle wear cost** (default 0.04 EUR/kWh), and **minimum profit margin**.
-  - **Hard daily charge cycle limit (default: max 2 cycles/day, configurable 1–5):** Tracks charge cycles already completed today, prevents rapid toggling, and automatically selects the most profitable charge windows when multiple price valleys occur.
-  - **Strictly causal & cost-preserving:** Never schedules discharges without stored energy, protects already-stored energy against discharging below its weighted purchase cost, and automatically exploits negative electricity prices.
-- **Live Operation with Real EUR Savings (`LiveMeteringTracker`):**
-  - Strictly decoupled from dry-run simulation: disabling Simulation Mode immediately switches planning to the **real Marstek SoC** and **live weighted stored-energy cost**, recalculating the schedule on the spot.
-  - Integrates real measured Marstek power (`marstek_power`), reconstructs true household load from your grid meter (`house_load = grid_power − marstek_power`), and tracks real **Daily Savings (Live)** and **Total Savings (Live)** in EUR.
-- **Switching Log & Future Schedule Visualization:**
-  - Persistent switching log (`Last Switch Time` + `history` attribute) showing exactly when charging or discharging turned on/off (timestamp, `LIVE`/`SIM` mode, price, SoC, and send status).
-  - Binary timeline sensors (`Charging Active`, `Discharging Active`, `Marstek Connected`, and optional `Tibber Pulse Connected` / `Shelly 3EM Emulator Active`) plus `Next Charge Start` and `Next Discharge Start` timestamps.
-  - Future schedule (`schedule` + grouped `planned_windows`) ready out of the box for **[Statistics Graph Chart Card](https://github.com/cataseven/Statistics-Graph-Chart-Card)** (`data_attribute: schedule` with price step line, shaded green charge & orange discharge step areas, dashed projected SoC curve, and a date picker reaching into tomorrow) as well as standard Home Assistant Markdown cards.
-- **Digital Twin Dry-Run Simulator:**
-  - Uses your live **Tibber Pulse Local** reading or existing **Shelly 3EM** total power entity in Home Assistant to simulate SoC, power flow, and net EUR savings safely before enabling live control.
-- **Local Wi-Fi Control for Marstek Venus E 3.0 (UDP Open API, Port 30000):**
-  - 100% local, no Marstek cloud required; sequential request locking and write rate-limiting protect the battery's Wi-Fi stack.
-  - Works without a configured Marstek IP (pure offline simulation), read-only alongside simulation, or in full live control mode.
+By default, the integration starts in **Simulation Mode (Dry-Run)**. As long as simulation mode is on, it never sends write commands to the battery. You can watch what it would do and check simulated EUR savings against your real household consumption before handing over live control.
 
----
+## What it does
 
-## Extensible Architecture
+- **Tibber day-ahead prices:** Pulls 15-minute prices from the Tibber GraphQL API (falling back to hourly if needed) and starts checking for tomorrow's prices after 13:00.
+- **Price-spread scheduling:** Plans charge, hold, and discharge windows over the available 24–48 h horizon using your battery capacity, average daily consumption, round-trip efficiency (default 80%), wear/cycle cost (default 0.04 EUR/kWh), and a configurable daily cycle cap (default max 2 charge cycles/day). It won't discharge below the weighted purchase price of the energy currently in the battery, and it automatically charges when prices go negative.
+- **Local Marstek Venus E 3.0 control:** Talks directly to the battery over local Wi-Fi UDP (port `30000`, no Marstek cloud). Also works read-only or completely offline without a battery IP if you just want to simulate first.
+- **Separate live and simulated tracking:** Switching off simulation mode immediately switches planning to the real battery SoC and live stored-energy cost, tracking real daily/total EUR savings separately from dry-run stats. Every state transition is logged in a persistent switching history.
 
-The codebase cleanly separates Home Assistant glue code from pure-Python core logic and pluggable hardware/price adapters:
+## Local Tibber Pulse & Virtual Shelly Pro 3EM
 
-- `core/optimizer.py` (`OptimizationStrategy` protocol): Ships with `SpreadSlotStrategy`; easily extensible for future PV or custom load forecasts via `OptimizationContext`.
-- `core/live_metering.py`, `core/simulator.py`, `core/savings.py`: Separate live metering, digital twin simulation, and weighted stored-energy cost accounting.
-- `drivers/base.py` (`BatteryDriver` protocol): Ships with `MarstekUdpDriver` (local Wi-Fi UDP port 30000); ready for additional transports such as Modbus TCP.
-- `providers/base.py` (`PriceProvider` protocol): Ships with `TibberGraphQLProvider` (dynamic prices), `providers/tibber_pulse_local.py` (`TibberPulseLocalClient` for direct local Tibber Pulse Bridge polling and SML/OBIS decoding), and `providers/shelly_udp_emulator.py` (`ShellyPro3EmUdpEmulator` for local Shelly Pro 3EM UDP JSON-RPC emulation).
+If you have a **Tibber Pulse Bridge**, the integration can poll it directly over your local network via HTTP (inspired by [marq24/ha-tibber-pulse-local](https://github.com/marq24/ha-tibber-pulse-local)), with no external Python packages and without taking up the bridge's single WebSocket slot:
 
----
+- Works with both classic bridge firmware (`/data.json`, `/metrics.json`, Basic Auth) and newer firmware ≥ 1794/2062 (`/node_data.json`, `/node_metrics.json`, Bearer API token).
+- Decodes binary SML 1.04 (with CRC-16 check and retry on broken frames), IEC 62056-21 / Logarex plaintext OBIS, and JSON payloads.
+- Exposes total grid power, per-phase power (L1/L2/L3), voltages, currents, grid frequency, total import/export kWh, and Pulse battery/signal diagnostics. These entities are only created when a Pulse Bridge host is configured.
+- Uses the Pulse reading directly as the live grid power source, falling back to an optional Shelly 3EM / HA power entity if configured.
 
-## Installation in Home Assistant
+### Built-in Shelly Pro 3EM UDP Emulator
 
-### Via HACS (Recommended)
-1. Open **HACS → Integrations → ⋮ (top right menu) → Custom repositories**.
-2. Add this repository URL with category **Integration**.
-3. Download **Marstek Tibber Battery Control** (latest versioned release) and perform a full Home Assistant restart.
+When Tibber Pulse Local is configured, you can turn on the **Shelly 3EM UDP Emulator** switch to re-serve your live Pulse power readings as a virtual Shelly Pro 3EM on UDP ports `1010` and `2220` (plus mDNS `_shelly._tcp.local.` via Home Assistant's Zeroconf).
 
-### Manual Installation
-Copy `custom_components/marstek_tibber_batterycontrol` into your Home Assistant `/config/custom_components/` directory and restart Home Assistant.
+This lets the Marstek Venus E 3.0 run native local zero-feed self-consumption (`Auto` mode) straight from your Tibber Pulse without installing a physical Shelly Pro 3EM or extra CT clamps. Requests are served through a fast ~1.5 s live cache so the battery's regulation loop gets fresh readings without overloading the ESP32 bridge. You can also set a small watt offset (e.g. `-20 W`) if you want to bias the zero-feed target, and inspect `binary_sensor.<device_prefix>_shelly_3em_emulator_active` to see bound ports, the polling battery IP, and request counts.
 
----
+## Installation
+
+### HACS
+1. Go to **HACS → Integrations → ⋮ → Custom repositories**.
+2. Add this repository URL as an **Integration**.
+3. Install **Marstek Tibber Battery Control** and restart Home Assistant.
+
+### Manual
+Copy `custom_components/marstek_tibber_batterycontrol` into `/config/custom_components/` and restart Home Assistant.
 
 ## Setup
 
-1. **Get a Tibber API Token:** Sign in at [developer.tibber.com](https://developer.tibber.com/) and create a Personal Access Token (for day-ahead prices).
-2. **Optional – Enable Marstek Local Open API:**
-   - Assign a static IP (DHCP reservation) to your Venus E 3.0 in your router.
-   - Enable the Local Open API in the Marstek mobile app (*Settings → Open API*, default UDP port `30000`, firmware ≥ 150 recommended).
-   - *Tip:* Leave the Marstek IP field empty if you want to run a pure dry-run simulation first.
-   - *Before enabling live mode:* Disable all Manual schedules and AI mode in the Marstek app and keep **Auto (self-consumption with Shelly 3EM)** as the fallback mode.
-3. **Optional – Enable Local Access on your Tibber Pulse Bridge:**
-   - Enable the Bridge's local web interface (if not already active) and assign a static IP in your router (or use `tibber-bridge`).
-   - On **Bridge firmware ≥ 2062 (Dec 2026+)**, create a local **API Token** in the Bridge web UI; on **classic firmware**, use the **Bridge admin password** printed on the device.
-   - To expose per-phase power (L1/L2/L3), voltages, currents, and frequency, ensure your digital electricity meter's extended info (`INF = ON`) is unlocked with your grid operator's PIN.
-4. **Optional – Pair Virtual Shelly Pro 3EM with Marstek Venus E 3.0:**
-   - Enable **Emulate Shelly Pro 3EM over UDP** in the integration options or via the **Shelly 3EM UDP Emulator** switch (listens on UDP ports `1010` and `2220` by default).
-   - In the Marstek app, go to **CT / Energy Meter → Shelly Pro 3EM** (ensure Home Assistant and the Marstek battery are on the same LAN/subnet so UDP broadcast/mDNS discovery works).
-   - Check the attributes of `binary_sensor.<device_prefix>_shelly_3em_emulator_active` to verify `bound_ports`, `last_client_ip`, and `requests_served`.
-5. **Add the Integration:** Go to **Settings → Devices & Services → Add Integration** and search for **Marstek Tibber Battery Control**:
-   - Enter your Tibber API Token
-   - Optional: enter your Marstek IP & UDP port (`30000`)
-   - Optional: select a **Shelly 3EM / HA grid power sensor** (in W, e.g. `sensor.shellyem3_total_power`)
-   - Optional: enter your **Tibber Pulse Bridge IP/hostname**, **API Token** or **Admin Password**, **Node ID** (usually `1`), and optionally enable the **Shelly Pro 3EM UDP Emulator**
-6. **Create a Dashboard:** A ready-to-use dashboard template built for **[Statistics Graph Chart Card](https://github.com/cataseven/Statistics-Graph-Chart-Card)** (future schedule graph with prices, shaded charge/discharge areas & SoC, 24 h live history with `state_strip` timelines, planned windows, switching log, and a dedicated **Grid & Phases (Pulse Local)** tab) is provided in [`docs/dashboard_example.yaml`](docs/dashboard_example.yaml).
+1. **Tibber API token:** Create a Personal Access Token at [developer.tibber.com](https://developer.tibber.com/).
+2. **Marstek Venus E 3.0 (optional):**
+   - Give the battery a fixed IP in your router and enable the local Open API in the Marstek app (*Settings → Open API*, UDP port `30000`, firmware ≥ 150 recommended).
+   - Leave the IP blank if you want to run a simulation first.
+   - Before turning off Simulation Mode, disable manual schedules and AI mode in the Marstek app and leave **Auto (self-consumption)** as the fallback.
+3. **Tibber Pulse Bridge (optional):**
+   - Make sure the bridge's local web interface is enabled and assign it a static IP (or use `tibber-bridge`).
+   - Use a local API token on bridge firmware ≥ 2062 (Dec 2026+), or the admin password printed on the bridge for classic firmware.
+   - To get L1/L2/L3 phase power, voltage, current, and frequency, unlock extended info (`INF = ON`) on your electricity meter with your grid operator's PIN.
+4. **Add the integration:** Go to **Settings → Devices & Services → Add Integration → Marstek Tibber Battery Control** and fill in your Tibber token plus whichever optional devices you have (Marstek IP, Shelly 3EM sensor, and/or Tibber Pulse Bridge).
+5. **Pair the virtual Shelly Pro 3EM (optional):** Enable the **Shelly 3EM UDP Emulator** switch (or option), then open the Marstek app and select **CT / Energy Meter → Shelly Pro 3EM**. Home Assistant and the battery need to be on the same LAN/subnet.
 
----
+## Dashboard
 
-## Development & Tests
+There is a ready-to-paste dashboard example in [`docs/dashboard_example.yaml`](docs/dashboard_example.yaml) with three tabs (Live & Schedule, Simulation, and Grid & Phases). The graphs use the HACS [Statistics Graph Chart Card](https://github.com/cataseven/Statistics-Graph-Chart-Card) to plot today's and tomorrow's Tibber prices alongside shaded charge/discharge areas, projected SoC, 24 h history strips, and 3-phase meter data.
 
-All core optimization, simulation, live metering, Tibber price provider, Tibber Pulse Local SML/OBIS decoder, Shelly Pro 3EM UDP emulator, and Marstek UDP driver tests run locally without requiring a Home Assistant installation:
+## Code layout & tests
+
+The core logic and device/protocol adapters don't depend on Home Assistant:
+
+- `core/` – optimizer (`optimizer.py`), live metering (`live_metering.py`), dry-run simulator (`simulator.py`), savings accounting (`savings.py`), and data models (`models.py`).
+- `drivers/` – local Marstek UDP driver (`marstek_udp.py`).
+- `providers/` – Tibber GraphQL client (`tibber.py`), local Tibber Pulse Bridge client + SML/OBIS decoder (`tibber_pulse_local.py`), and the Shelly Pro 3EM UDP emulator (`shelly_udp_emulator.py`).
+
+Run the test suite and linter locally without needing Home Assistant installed:
 
 ```bash
 pytest

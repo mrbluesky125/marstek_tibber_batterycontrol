@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "marstek-tibber-batterycontrol"
 version = "1.0.0"
-description = "Home Assistant custom integration for local price-based control and simulation of a Marstek Venus E 3.0 battery using Tibber dynamic prices and a Shelly 3EM smart meter."
+description = "All-in-one Home Assistant integration for Tibber and a home battery (Marstek Venus E 3.0) to balance fluctuating electricity prices, with local Tibber Pulse polling and Shelly Pro 3EM UDP emulation."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { file = "LICENSE" }
