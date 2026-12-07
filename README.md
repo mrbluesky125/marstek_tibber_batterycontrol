@@ -74,3 +74,7 @@ Run the test suite and linter locally without needing Home Assistant installed:
 pytest
 ruff check .
 ```
+
+## Kudos
+
+Special kudos to [marq24](https://github.com/marq24) for [ha-tibber-pulse-local](https://github.com/marq24/ha-tibber-pulse-local) and all the reverse-engineering work on the local Tibber Pulse Bridge endpoints, firmware quirks, and OBIS mappings that made the local Pulse integration here possible.
