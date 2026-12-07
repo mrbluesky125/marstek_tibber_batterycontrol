@@ -1,0 +1,449 @@
+"""Local WLAN UDP JSON-RPC driver for Marstek Venus E 3.0 (Open API Port 30000)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from typing import Any
+
+from ..const import (
+    DEFAULT_MARSTEK_PORT,
+    MARSTEK_MIN_SET_MODE_INTERVAL_SECONDS,
+    MARSTEK_PASSIVE_CD_TIME_SECONDS,
+    MARSTEK_UDP_TIMEOUT_SECONDS,
+)
+from ..core.models import (
+    BatteryCommand,
+    BatteryStatus,
+    ControlAction,
+    ControllerConfig,
+    DischargeMode,
+)
+from .base import BatteryDriverError
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class _SingleReplyUdpProtocol(asyncio.DatagramProtocol):
+    """Minimal asyncio UDP protocol waiting for the first valid JSON datagram."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self.future: asyncio.Future[bytes] = loop.create_future()
+        self.transport: asyncio.DatagramTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        if not self.future.done() and data:
+            self.future.set_result(data)
+
+    def error_received(self, exc: Exception) -> None:
+        if not self.future.done():
+            self.future.set_exception(exc)
+
+
+class MarstekUdpDriver:
+    """Async local UDP JSON-RPC client for the Marstek Venus E 3.0 Open API.
+
+    Design safeguards based on Venus E 3.0 firmware behavior:
+    - Strictly sequential requests via ``asyncio.Lock`` to avoid Wi-Fi buffer lockups.
+    - Uses monotonically increasing integer JSON-RPC IDs (some Venus E 3.0 firmwares
+      reject string IDs).
+    - Reads ``ES.GetMode`` first (most reliable across firmwares) and supplements with
+      ``ES.GetStatus``; derives ``power_w`` from ``-ongrid_power`` when ``bat_power``
+      is omitted (FW >= 154).
+    - Enforces ``dry_run=True`` strictly: never transmits ``ES.SetMode`` during
+      simulation, while returning the exact payload that would be sent in live mode.
+    - Rate-limits live ``ES.SetMode`` writes to protect the Wi-Fi stack.
+    """
+
+    def __init__(
+        self,
+        *,
+        host: str | None,
+        port: int = DEFAULT_MARSTEK_PORT,
+        timeout_s: float = MARSTEK_UDP_TIMEOUT_SECONDS,
+        inter_request_delay_s: float = 0.35,
+        min_set_mode_interval_s: float = MARSTEK_MIN_SET_MODE_INTERVAL_SECONDS,
+        passive_cd_time_s: int = MARSTEK_PASSIVE_CD_TIME_SECONDS,
+    ) -> None:
+        """Initialize the Marstek Venus E 3.0 UDP driver."""
+        self._host = host.strip() if isinstance(host, str) else ""
+        self._port = int(port)
+        self._timeout_s = float(timeout_s)
+        self._inter_request_delay_s = max(0.0, float(inter_request_delay_s))
+        self._min_set_mode_interval_s = max(0.0, float(min_set_mode_interval_s))
+        self._passive_cd_time_s = max(30, int(passive_cd_time_s))
+
+        self._lock = asyncio.Lock()
+        self._next_id = 1
+        self._last_set_mode_monotonic: float = 0.0
+        self._last_live_mode: str | None = None
+
+    @property
+    def host(self) -> str:
+        """Return configured battery IP/hostname (empty string if offline)."""
+        return self._host
+
+    @property
+    def port(self) -> int:
+        """Return configured UDP port."""
+        return self._port
+
+    @property
+    def is_configured(self) -> bool:
+        """Return True if a physical Marstek host address is configured."""
+        return bool(self._host)
+
+    def _allocate_id(self) -> int:
+        """Return the next positive integer JSON-RPC message ID."""
+        msg_id = self._next_id
+        self._next_id = 1 if self._next_id >= 60000 else self._next_id + 1
+        return msg_id
+
+    async def _send_rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Send a single UDP JSON-RPC request and return the parsed response dict."""
+        if not self.is_configured:
+            raise BatteryDriverError("Marstek host is not configured")
+
+        payload = {
+            "id": self._allocate_id(),
+            "method": method,
+            "params": params,
+        }
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+        async with self._lock:
+            loop = asyncio.get_running_loop()
+            protocol = _SingleReplyUdpProtocol(loop)
+            transport: asyncio.DatagramTransport | None = None
+            try:
+                transport, _ = await loop.create_datagram_endpoint(
+                    lambda: protocol,
+                    remote_addr=(self._host, self._port),
+                )
+                transport.sendto(encoded)
+                raw = await asyncio.wait_for(protocol.future, timeout=self._timeout_s)
+            except TimeoutError as err:
+                raise BatteryDriverError(
+                    f"UDP timeout waiting for {method} from {self._host}:{self._port}"
+                ) from err
+            except OSError as err:
+                raise BatteryDriverError(
+                    f"UDP network error for {method} ({self._host}:{self._port}): {err}"
+                ) from err
+            finally:
+                if transport is not None:
+                    transport.close()
+
+        try:
+            response = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            raise BatteryDriverError(f"Invalid JSON response for {method}: {err}") from err
+
+        if not isinstance(response, dict):
+            raise BatteryDriverError(f"Unexpected non-dict UDP response for {method}")
+
+        if "error" in response and response["error"] is not None:
+            raise BatteryDriverError(
+                f"Marstek RPC error on {method}: {response['error']}"
+            )
+
+        result = response.get("result")
+        if not isinstance(result, dict):
+            raise BatteryDriverError(
+                f"Marstek RPC response for {method} missing 'result' object"
+            )
+        return result
+
+    async def async_ping(self) -> dict[str, Any]:
+        """Probe device reachability via Marstek.GetDevice or ES.GetMode."""
+        try:
+            return await self._send_rpc("Marstek.GetDevice", {"ble_mac": "0"})
+        except BatteryDriverError:
+            return await self._send_rpc("ES.GetMode", {"id": 0})
+
+    async def async_get_status(self) -> BatteryStatus:
+        """Read current live status from the Marstek Venus E 3.0 over WLAN UDP."""
+        if not self.is_configured:
+            return BatteryStatus(
+                available=False,
+                last_error="Offline simulation mode (no Marstek host configured)",
+            )
+
+        mode_data: dict[str, Any] = {}
+        status_data: dict[str, Any] = {}
+        errors: list[str] = []
+
+        try:
+            mode_data = await self._send_rpc("ES.GetMode", {"id": 0})
+        except BatteryDriverError as err:
+            errors.append(str(err))
+
+        if self._inter_request_delay_s > 0:
+            await asyncio.sleep(self._inter_request_delay_s)
+
+        try:
+            status_data = await self._send_rpc("ES.GetStatus", {"id": 0})
+        except BatteryDriverError as err:
+            errors.append(str(err))
+
+        if not mode_data and not status_data:
+            return BatteryStatus(
+                available=False,
+                last_error="; ".join(errors) if errors else "No response from Marstek battery",
+            )
+
+        return self._parse_status(mode_data=mode_data, status_data=status_data)
+
+    @staticmethod
+    def _parse_status(
+        *, mode_data: dict[str, Any], status_data: dict[str, Any]
+    ) -> BatteryStatus:
+        """Merge ES.GetMode and ES.GetStatus payloads into a normalized BatteryStatus."""
+        soc_raw = status_data.get("bat_soc")
+        if soc_raw is None:
+            soc_raw = mode_data.get("bat_soc")
+
+        ongrid_raw = status_data.get("ongrid_power")
+        if ongrid_raw is None:
+            ongrid_raw = mode_data.get("ongrid_power")
+
+        bat_power_raw = status_data.get("bat_power")
+        # Unified sign convention: positive = charging from grid, negative = discharging
+        # On Venus E FW >= 154, bat_power is omitted and ongrid_power < 0 means charging.
+        if bat_power_raw is not None:
+            power_w: float | None = float(bat_power_raw)
+        elif ongrid_raw is not None:
+            power_w = -float(ongrid_raw)
+        else:
+            power_w = None
+
+        ct_raw = mode_data.get("ct_state")
+        ct_connected = bool(ct_raw) if ct_raw is not None else None
+
+        operating_mode_raw = mode_data.get("mode")
+        operating_mode = str(operating_mode_raw) if operating_mode_raw is not None else None
+
+        return BatteryStatus(
+            soc=float(soc_raw) if soc_raw is not None else None,
+            capacity_wh=(
+                float(status_data["bat_cap"])
+                if status_data.get("bat_cap") is not None
+                else None
+            ),
+            power_w=power_w,
+            ongrid_power_w=float(ongrid_raw) if ongrid_raw is not None else None,
+            pv_power_w=(
+                float(status_data["pv_power"])
+                if status_data.get("pv_power") is not None
+                else None
+            ),
+            operating_mode=operating_mode,
+            ct_connected=ct_connected,
+            grid_import_wh=(
+                float(status_data["total_grid_input_energy"])
+                if status_data.get("total_grid_input_energy") is not None
+                else None
+            ),
+            grid_export_wh=(
+                float(status_data["total_grid_output_energy"])
+                if status_data.get("total_grid_output_energy") is not None
+                else None
+            ),
+            available=True,
+            last_error=None,
+            raw={"ES.GetMode": mode_data, "ES.GetStatus": status_data},
+        )
+
+    def build_command(
+        self,
+        *,
+        action: ControlAction,
+        config: ControllerConfig,
+        grid_power_w: float | None = None,
+    ) -> BatteryCommand | None:
+        """Build the ES.SetMode JSON-RPC payload for the desired high-level action."""
+        cfg = config.sanitized()
+        if action == ControlAction.IDLE:
+            return None
+
+        if action == ControlAction.CHARGE:
+            # Marstek Passive mode convention: negative power = charge from grid
+            target_w = -int(round(cfg.max_charge_power_w))
+            params: dict[str, Any] = {
+                "id": 0,
+                "config": {
+                    "mode": "Passive",
+                    "passive_cfg": {
+                        "power": target_w,
+                        "cd_time": self._passive_cd_time_s,
+                    },
+                },
+            }
+            return BatteryCommand(
+                action=action,
+                mode="Passive",
+                power_w=target_w,
+                cd_time_s=self._passive_cd_time_s,
+                payload={"method": "ES.SetMode", "params": params},
+                dry_run=True,
+                sent=False,
+            )
+
+        if action == ControlAction.HOLD:
+            params = {
+                "id": 0,
+                "config": {
+                    "mode": "Passive",
+                    "passive_cfg": {
+                        "power": 0,
+                        "cd_time": self._passive_cd_time_s,
+                    },
+                },
+            }
+            return BatteryCommand(
+                action=action,
+                mode="Passive",
+                power_w=0,
+                cd_time_s=self._passive_cd_time_s,
+                payload={"method": "ES.SetMode", "params": params},
+                dry_run=True,
+                sent=False,
+            )
+
+        if action == ControlAction.DISCHARGE:
+            if cfg.discharge_mode == DischargeMode.AUTO_SELF_CONSUMPTION:
+                params = {
+                    "id": 0,
+                    "config": {
+                        "mode": "Auto",
+                        "auto_cfg": {"enable": 1},
+                    },
+                }
+                return BatteryCommand(
+                    action=action,
+                    mode="Auto",
+                    power_w=0,
+                    cd_time_s=0,
+                    payload={"method": "ES.SetMode", "params": params},
+                    dry_run=True,
+                    sent=False,
+                )
+
+            # Passive closed-loop discharge using Shelly 3EM grid import power
+            house_w = max(0.0, float(grid_power_w)) if grid_power_w is not None else cfg.assumed_discharge_load_w
+            target_w = int(round(min(house_w, cfg.max_discharge_power_w)))
+            params = {
+                "id": 0,
+                "config": {
+                    "mode": "Passive",
+                    "passive_cfg": {
+                        "power": target_w,
+                        "cd_time": self._passive_cd_time_s,
+                    },
+                },
+            }
+            return BatteryCommand(
+                action=action,
+                mode="Passive",
+                power_w=target_w,
+                cd_time_s=self._passive_cd_time_s,
+                payload={"method": "ES.SetMode", "params": params},
+                dry_run=True,
+                sent=False,
+            )
+
+        return None
+
+    async def async_apply_action(
+        self,
+        *,
+        action: ControlAction,
+        config: ControllerConfig,
+        grid_power_w: float | None = None,
+        dry_run: bool = True,
+    ) -> BatteryCommand | None:
+        """Build and optionally transmit the control command to the Venus E 3.0.
+
+        Guaranteed read-only when ``dry_run=True`` or ``config.simulation_mode=True``.
+        """
+        cmd = self.build_command(action=action, config=config, grid_power_w=grid_power_w)
+        if cmd is None:
+            return None
+
+        # Double safety guard: respect both explicit dry_run and config.simulation_mode
+        effective_dry_run = bool(dry_run or config.simulation_mode)
+        if effective_dry_run:
+            _LOGGER.debug(
+                "[SIMULATION / DRY-RUN] Would send %s (action=%s, mode=%s, power=%s W)",
+                cmd.payload,
+                cmd.action.value,
+                cmd.mode,
+                cmd.power_w,
+            )
+            return cmd
+
+        if not self.is_configured:
+            _LOGGER.warning(
+                "Live mode requested for action=%s, but no Marstek host is configured",
+                cmd.action.value,
+            )
+            return BatteryCommand(
+                action=cmd.action,
+                mode=cmd.mode,
+                power_w=cmd.power_w,
+                cd_time_s=cmd.cd_time_s,
+                payload=cmd.payload,
+                dry_run=False,
+                sent=False,
+            )
+
+        # Protect the Wi-Fi UDP stack from excessive write bursts
+        now_mono = time.monotonic()
+        if (
+            self._last_set_mode_monotonic > 0
+            and (now_mono - self._last_set_mode_monotonic) < self._min_set_mode_interval_s
+        ):
+            _LOGGER.debug(
+                "Skipping ES.SetMode rate-limited write (action=%s)", cmd.action.value
+            )
+            return BatteryCommand(
+                action=cmd.action,
+                mode=cmd.mode,
+                power_w=cmd.power_w,
+                cd_time_s=cmd.cd_time_s,
+                payload=cmd.payload,
+                dry_run=False,
+                sent=False,
+            )
+
+        # Auto mode should only be sent once on transition (not continuously spammed)
+        if cmd.mode == "Auto" and self._last_live_mode == "Auto":
+            return BatteryCommand(
+                action=cmd.action,
+                mode=cmd.mode,
+                power_w=cmd.power_w,
+                cd_time_s=cmd.cd_time_s,
+                payload=cmd.payload,
+                dry_run=False,
+                sent=False,
+            )
+
+        result = await self._send_rpc("ES.SetMode", cmd.payload["params"])
+        self._last_set_mode_monotonic = time.monotonic()
+        self._last_live_mode = cmd.mode
+        sent_ok = bool(result.get("set_result", True))
+        return BatteryCommand(
+            action=cmd.action,
+            mode=cmd.mode,
+            power_w=cmd.power_w,
+            cd_time_s=cmd.cd_time_s,
+            payload=cmd.payload,
+            dry_run=False,
+            sent=sent_ok,
+        )

@@ -1,0 +1,100 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Marstek Tibber Battery Control",
+        "description": "Connect your Tibber account, optionally the local Wi-Fi IP of your Marstek Venus E 3.0 (Open API UDP port 30000), and your Shelly 3EM grid power sensor. The integration starts in safe Simulation Mode (Dry-Run) by default.",
+        "data": {
+          "tibber_token": "Tibber API Access Token",
+          "marstek_host": "Marstek Venus E 3.0 IP address (leave empty for pure simulation)",
+          "marstek_port": "Marstek Open API UDP port",
+          "grid_power_entity": "Shelly 3EM grid power sensor (optional, recommended)"
+        }
+      },
+      "select_home": {
+        "title": "Select Tibber Home",
+        "description": "Choose the Tibber home/contract whose dynamic electricity prices should be used.",
+        "data": {
+          "tibber_home_id": "Tibber Home"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Invalid Tibber API token. Please check your token at developer.tibber.com.",
+      "cannot_connect_tibber": "Failed to connect to the Tibber API.",
+      "no_tibber_homes": "No homes were found for this Tibber access token.",
+      "cannot_connect_marstek": "Could not reach Marstek Venus E 3.0 at this IP/UDP port. Make sure Open API is enabled in the Marstek app (or leave IP empty for pure simulation)."
+    },
+    "abort": {
+      "already_configured": "This Tibber home is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Battery, Shelly 3EM & Economics Settings",
+        "description": "While Simulation Mode is active, no write commands are ever sent to the Marstek Venus E 3.0.",
+        "data": {
+          "simulation_mode": "Simulation Mode (Dry-Run, read-only)",
+          "marstek_host": "Marstek Venus E 3.0 IP address",
+          "marstek_port": "Marstek Open API UDP port",
+          "grid_power_entity": "Shelly 3EM grid power sensor (W)",
+          "capacity_kwh": "Battery capacity (kWh)",
+          "min_soc_pct": "Minimum State of Charge (Min SoC %)",
+          "max_soc_pct": "Maximum State of Charge (Max SoC %)",
+          "max_charge_power_w": "Maximum charge power (W)",
+          "max_discharge_power_w": "Maximum discharge power (W)",
+          "round_trip_efficiency": "Round-trip efficiency (e.g. 0.80 = 80%)",
+          "cycle_cost_eur_kwh": "Battery wear / cycle cost (EUR/kWh)",
+          "min_profit_margin_eur_kwh": "Minimum profit margin (EUR/kWh)",
+          "assumed_discharge_load_w": "Assumed house load for planning / fallback (W)",
+          "discharge_mode": "Discharge mode (for future live control)",
+          "poll_interval_seconds": "Polling interval (seconds, min 15s)",
+          "initial_sim_soc_pct": "Initial SoC after simulation reset (%)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "planned_action": {
+        "name": "Planned Action",
+        "state": {
+          "charge": "Charge",
+          "hold": "Hold (Standby)",
+          "discharge": "Discharge",
+          "idle": "Idle"
+        }
+      },
+      "current_price": { "name": "Current Electricity Price" },
+      "break_even_discharge_price": { "name": "Break-Even Discharge Price" },
+      "daily_price_spread": { "name": "Daily Price Spread" },
+      "simulated_soc": { "name": "Simulated Battery SoC" },
+      "simulated_power": { "name": "Simulated Battery Power" },
+      "simulated_stored_price": { "name": "Simulated Stored Energy Price" },
+      "simulated_daily_savings": { "name": "Simulated Daily Savings" },
+      "simulated_total_savings": { "name": "Simulated Total Savings" },
+      "simulated_charged_energy": { "name": "Simulated Charged Energy" },
+      "simulated_discharged_energy": { "name": "Simulated Discharged Energy" },
+      "marstek_soc": { "name": "Marstek Battery SoC (Live)" },
+      "marstek_power": { "name": "Marstek Battery Power (Live)" },
+      "marstek_operating_mode": { "name": "Marstek Operating Mode (Live)" }
+    },
+    "switch": {
+      "simulation_mode": { "name": "Simulation Mode (Dry-Run)" },
+      "controller_enabled": { "name": "Controller Enabled" }
+    },
+    "number": {
+      "min_soc": { "name": "Min SoC" },
+      "max_soc": { "name": "Max SoC" },
+      "max_charge_power": { "name": "Max Charge Power" },
+      "max_discharge_power": { "name": "Max Discharge Power" },
+      "cycle_cost": { "name": "Cycle Cost" },
+      "round_trip_efficiency": { "name": "Round-Trip Efficiency" }
+    },
+    "button": {
+      "refresh_prices": { "name": "Refresh Prices & Plan" },
+      "reset_simulation": { "name": "Reset Simulation" }
+    }
+  }
+}

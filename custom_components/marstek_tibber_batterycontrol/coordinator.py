@@ -1,0 +1,378 @@
+"""DataUpdateCoordinator combining Tibber prices, Shelly 3EM load, Marstek UDP & simulator."""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    CONF_ASSUMED_DISCHARGE_LOAD_W,
+    CONF_CAPACITY_KWH,
+    CONF_CONTROLLER_ENABLED,
+    CONF_CYCLE_COST_EUR_KWH,
+    CONF_DISCHARGE_MODE,
+    CONF_GRID_POWER_ENTITY,
+    CONF_INITIAL_SIM_SOC_PCT,
+    CONF_MARSTEK_HOST,
+    CONF_MARSTEK_PORT,
+    CONF_MAX_CHARGE_POWER_W,
+    CONF_MAX_DISCHARGE_POWER_W,
+    CONF_MAX_SOC_PCT,
+    CONF_MIN_PROFIT_MARGIN_EUR_KWH,
+    CONF_MIN_SOC_PCT,
+    CONF_POLL_INTERVAL_SECONDS,
+    CONF_ROUND_TRIP_EFFICIENCY,
+    CONF_SIMULATION_MODE,
+    CONF_TIBBER_HOME_ID,
+    CONF_TIBBER_TOKEN,
+    DEFAULT_ASSUMED_DISCHARGE_LOAD_W,
+    DEFAULT_CAPACITY_KWH,
+    DEFAULT_CONTROLLER_ENABLED,
+    DEFAULT_CYCLE_COST_EUR_KWH,
+    DEFAULT_DISCHARGE_MODE,
+    DEFAULT_INITIAL_SIM_SOC_PCT,
+    DEFAULT_MARSTEK_PORT,
+    DEFAULT_MAX_CHARGE_POWER_W,
+    DEFAULT_MAX_DISCHARGE_POWER_W,
+    DEFAULT_MAX_SOC_PCT,
+    DEFAULT_MIN_PROFIT_MARGIN_EUR_KWH,
+    DEFAULT_MIN_SOC_PCT,
+    DEFAULT_POLL_INTERVAL_SECONDS,
+    DEFAULT_ROUND_TRIP_EFFICIENCY,
+    DEFAULT_SIMULATION_MODE,
+    DOMAIN,
+    STORAGE_KEY_PREFIX,
+    STORAGE_VERSION,
+)
+from .core.models import (
+    BatteryCommand,
+    BatteryStatus,
+    ControllerConfig,
+    DischargeMode,
+    OptimizationContext,
+    OptimizationPlan,
+    PriceSlot,
+    SavingsState,
+)
+from .core.optimizer import OptimizationStrategy, SpreadSlotStrategy
+from .core.savings import SavingsTracker
+from .core.simulator import BatterySimulator
+from .drivers.base import BatteryDriver, BatteryDriverError
+from .drivers.marstek_udp import MarstekUdpDriver
+from .providers.base import PriceProvider, PriceProviderError
+from .providers.tibber import AsyncHttpSession, TibberGraphQLProvider
+
+_LOGGER = logging.getLogger(__name__)
+_PERSIST_INTERVAL_SECONDS = 300.0
+
+
+@dataclass(slots=True)
+class CoordinatorData:
+    """Snapshot exposed to all Home Assistant entities."""
+
+    plan: OptimizationPlan
+    battery_status: BatteryStatus
+    savings: SavingsState
+    config: ControllerConfig
+    prices: list[PriceSlot] = field(default_factory=list)
+    grid_power_w: float | None = None
+    last_command: BatteryCommand | None = None
+    price_resolution: str = "QUARTER_HOURLY"
+    last_error: str | None = None
+
+
+class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
+    """Coordinates price fetching, battery telemetry, optimization and dry-run simulation."""
+
+    def __init__(
+        self,
+        *,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        session: AsyncHttpSession,
+        strategy: OptimizationStrategy | None = None,
+        price_provider: PriceProvider | None = None,
+        battery_driver: BatteryDriver | None = None,
+    ) -> None:
+        """Initialize the coordinator."""
+        self.entry = entry
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}_{entry.entry_id}"
+        )
+        self._last_persist_monotonic: float = 0.0
+
+        self._host = str(self._get_setting(CONF_MARSTEK_HOST, "") or "").strip()
+        self._port = int(self._get_setting(CONF_MARSTEK_PORT, DEFAULT_MARSTEK_PORT))
+        self._poll_interval = max(
+            15, int(self._get_setting(CONF_POLL_INTERVAL_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS))
+        )
+
+        self.price_provider: PriceProvider = (
+            price_provider
+            if price_provider is not None
+            else TibberGraphQLProvider(
+                access_token=str(entry.data[CONF_TIBBER_TOKEN]),
+                session=session,
+            )
+        )
+        self.battery_driver: BatteryDriver = (
+            battery_driver
+            if battery_driver is not None
+            else MarstekUdpDriver(host=self._host, port=self._port)
+        )
+        self.strategy: OptimizationStrategy = (
+            strategy if strategy is not None else SpreadSlotStrategy()
+        )
+        self.tracker = SavingsTracker()
+        self.simulator = BatterySimulator(self.tracker)
+        self.runtime_config: ControllerConfig = self._build_controller_config()
+        self._force_price_refresh = False
+
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"{DOMAIN}_{entry.entry_id}",
+            update_interval=timedelta(seconds=self._poll_interval),
+        )
+
+    def _get_setting(self, key: str, default: Any) -> Any:
+        """Read a setting from entry.options with fallback to entry.data and default."""
+        if key in self.entry.options:
+            return self.entry.options[key]
+        if key in self.entry.data:
+            return self.entry.data[key]
+        return default
+
+    def _build_controller_config(self) -> ControllerConfig:
+        """Build a sanitized ControllerConfig from current config entry data/options."""
+        raw_discharge_mode = str(
+            self._get_setting(CONF_DISCHARGE_MODE, DEFAULT_DISCHARGE_MODE)
+        )
+        try:
+            discharge_mode = DischargeMode(raw_discharge_mode)
+        except ValueError:
+            discharge_mode = DischargeMode.AUTO_SELF_CONSUMPTION
+
+        return ControllerConfig(
+            capacity_kwh=float(self._get_setting(CONF_CAPACITY_KWH, DEFAULT_CAPACITY_KWH)),
+            min_soc_pct=float(self._get_setting(CONF_MIN_SOC_PCT, DEFAULT_MIN_SOC_PCT)),
+            max_soc_pct=float(self._get_setting(CONF_MAX_SOC_PCT, DEFAULT_MAX_SOC_PCT)),
+            max_charge_power_w=float(
+                self._get_setting(CONF_MAX_CHARGE_POWER_W, DEFAULT_MAX_CHARGE_POWER_W)
+            ),
+            max_discharge_power_w=float(
+                self._get_setting(CONF_MAX_DISCHARGE_POWER_W, DEFAULT_MAX_DISCHARGE_POWER_W)
+            ),
+            round_trip_efficiency=float(
+                self._get_setting(
+                    CONF_ROUND_TRIP_EFFICIENCY, DEFAULT_ROUND_TRIP_EFFICIENCY
+                )
+            ),
+            cycle_cost_eur_kwh=float(
+                self._get_setting(CONF_CYCLE_COST_EUR_KWH, DEFAULT_CYCLE_COST_EUR_KWH)
+            ),
+            min_profit_margin_eur_kwh=float(
+                self._get_setting(
+                    CONF_MIN_PROFIT_MARGIN_EUR_KWH, DEFAULT_MIN_PROFIT_MARGIN_EUR_KWH
+                )
+            ),
+            assumed_discharge_load_w=float(
+                self._get_setting(
+                    CONF_ASSUMED_DISCHARGE_LOAD_W, DEFAULT_ASSUMED_DISCHARGE_LOAD_W
+                )
+            ),
+            discharge_mode=discharge_mode,
+            simulation_mode=bool(
+                self._get_setting(CONF_SIMULATION_MODE, DEFAULT_SIMULATION_MODE)
+            ),
+            controller_enabled=bool(
+                self._get_setting(CONF_CONTROLLER_ENABLED, DEFAULT_CONTROLLER_ENABLED)
+            ),
+        ).sanitized()
+
+    def reload_runtime_config(self) -> None:
+        """Re-read mutable runtime config parameters from the ConfigEntry."""
+        self.runtime_config = self._build_controller_config()
+
+    def needs_reload_for_options(self, entry: ConfigEntry) -> bool:
+        """Return True if transport/polling parameters changed and require a full reload."""
+        new_host = str(entry.options.get(CONF_MARSTEK_HOST, entry.data.get(CONF_MARSTEK_HOST, "")) or "").strip()
+        new_port = int(entry.options.get(CONF_MARSTEK_PORT, entry.data.get(CONF_MARSTEK_PORT, DEFAULT_MARSTEK_PORT)))
+        new_poll = max(
+            15,
+            int(
+                entry.options.get(
+                    CONF_POLL_INTERVAL_SECONDS,
+                    entry.data.get(CONF_POLL_INTERVAL_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS),
+                )
+            ),
+        )
+        return (
+            new_host != self._host
+            or new_port != self._port
+            or new_poll != self._poll_interval
+        )
+
+    async def async_initialize(self) -> None:
+        """Restore persisted simulator & savings state from Home Assistant storage."""
+        stored = await self._store.async_load()
+        if isinstance(stored, dict):
+            self.tracker.state = SavingsState.from_dict(stored)
+            _LOGGER.debug(
+                "Restored simulation state: soc=%.1f%%, total_savings=%.2f EUR",
+                self.tracker.state.soc_pct,
+                self.tracker.state.total_savings_eur,
+            )
+        else:
+            initial_soc = float(
+                self._get_setting(CONF_INITIAL_SIM_SOC_PCT, DEFAULT_INITIAL_SIM_SOC_PCT)
+            )
+            self.tracker.state.soc_pct = max(0.0, min(100.0, initial_soc))
+
+    async def async_persist_state(self, *, force: bool = False) -> None:
+        """Persist current simulation & savings state to HA storage (throttled)."""
+        now_mono = time.monotonic()
+        if not force and (now_mono - self._last_persist_monotonic) < _PERSIST_INTERVAL_SECONDS:
+            return
+        await self._store.async_save(self.tracker.state.to_dict())
+        self._last_persist_monotonic = now_mono
+
+    async def async_set_option(self, key: str, value: Any) -> None:
+        """Update a single option in the ConfigEntry and immediately recompute."""
+        new_options = dict(self.entry.options)
+        new_options[key] = value
+        self.hass.config_entries.async_update_entry(self.entry, options=new_options)
+        self.reload_runtime_config()
+        await self.async_request_refresh()
+
+    async def async_force_refresh_prices(self) -> None:
+        """Force an immediate refresh from the Tibber API on the next update."""
+        self._force_price_refresh = True
+        await self.async_request_refresh()
+
+    async def async_reset_simulation(self) -> None:
+        """Reset simulated battery SoC and accumulated savings counters."""
+        initial_soc = float(
+            self._get_setting(CONF_INITIAL_SIM_SOC_PCT, DEFAULT_INITIAL_SIM_SOC_PCT)
+        )
+        # If live battery SoC is available, start the fresh simulation from real SoC
+        if self.data and self.data.battery_status.available and self.data.battery_status.soc is not None:
+            initial_soc = self.data.battery_status.soc
+
+        ref_price = self.data.plan.current_price_eur_kwh if self.data else None
+        self.tracker.reset(
+            initial_soc_pct=initial_soc,
+            reference_price_eur_kwh=ref_price,
+            round_trip_efficiency=self.runtime_config.round_trip_efficiency,
+        )
+        await self.async_persist_state(force=True)
+        await self.async_request_refresh()
+
+    def _read_grid_power_w(self) -> float | None:
+        """Read current house grid power (Watts) from the configured Shelly 3EM entity."""
+        entity_id = self._get_setting(CONF_GRID_POWER_ENTITY, None)
+        if not entity_id:
+            return None
+        state = self.hass.states.get(str(entity_id))
+        if state is None or state.state in ("unknown", "unavailable", "", None):
+            return None
+        try:
+            value = float(state.state)
+        except (ValueError, TypeError):
+            return None
+
+        unit = str(state.attributes.get("unit_of_measurement", "W") or "W").strip()
+        if unit.lower() == "kw":
+            return value * 1000.0
+        return value
+
+    async def _async_update_data(self) -> CoordinatorData:
+        """Fetch Tibber prices & Marstek status, run optimizer, step simulator."""
+        now = dt_util.now()
+        self.runtime_config = self._build_controller_config()
+        cfg = self.runtime_config
+
+        home_id = self.entry.data.get(CONF_TIBBER_HOME_ID)
+        force_refresh = self._force_price_refresh
+        self._force_price_refresh = False
+
+        try:
+            prices = await self.price_provider.async_get_prices(
+                home_id=str(home_id) if home_id else None,
+                now=now,
+                force_refresh=force_refresh,
+            )
+        except PriceProviderError as err:
+            raise UpdateFailed(f"Failed to fetch Tibber prices: {err}") from err
+
+        battery_status = await self.battery_driver.async_get_status()
+        grid_power_w = self._read_grid_power_w()
+
+        # Choose SoC source: digital twin in simulation mode, real battery in live mode
+        if cfg.simulation_mode:
+            planning_soc = self.simulator.state.soc_pct
+        elif battery_status.available and battery_status.soc is not None:
+            planning_soc = battery_status.soc
+        else:
+            planning_soc = self.simulator.state.soc_pct
+
+        # Ensure initial stored price is anchored to real Tibber price before planning
+        current_price_slot = next((s for s in prices if s.contains(now)), None)
+        ref_price = current_price_slot.total if current_price_slot else (prices[0].total if prices else None)
+        self.tracker.initialize_stored_price_if_needed(ref_price, cfg.round_trip_efficiency)
+
+        context = OptimizationContext(current_grid_power_w=grid_power_w)
+        plan = self.strategy.plan(
+            now=now,
+            prices=prices,
+            current_soc_pct=planning_soc,
+            stored_energy_price_eur_kwh=self.tracker.state.avg_stored_price_eur_kwh,
+            config=cfg,
+            context=context,
+        )
+
+        # Advance virtual battery twin in simulation mode
+        if cfg.simulation_mode:
+            self.simulator.step(
+                now=now,
+                action=plan.current_action,
+                price_eur_kwh=plan.current_price_eur_kwh,
+                grid_power_w=grid_power_w,
+                config=cfg,
+            )
+            await self.async_persist_state(force=False)
+
+        last_command: BatteryCommand | None = None
+        last_error: str | None = battery_status.last_error
+        try:
+            last_command = await self.battery_driver.async_apply_action(
+                action=plan.current_action,
+                config=cfg,
+                grid_power_w=grid_power_w,
+                dry_run=cfg.simulation_mode,
+            )
+        except BatteryDriverError as err:
+            last_error = str(err)
+            _LOGGER.warning("Marstek command execution failed: %s", err)
+
+        resolution = getattr(self.price_provider, "last_resolution", "QUARTER_HOURLY")
+        return CoordinatorData(
+            plan=plan,
+            battery_status=battery_status,
+            savings=self.tracker.state,
+            config=cfg,
+            prices=prices,
+            grid_power_w=grid_power_w,
+            last_command=last_command,
+            price_resolution=str(resolution),
+            last_error=last_error,
+        )

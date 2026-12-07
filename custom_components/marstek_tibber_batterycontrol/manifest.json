@@ -1,0 +1,11 @@
+{
+  "domain": "marstek_tibber_batterycontrol",
+  "name": "Marstek Tibber Battery Control",
+  "codeowners": ["@mrbluesky125"],
+  "config_flow": true,
+  "documentation": "https://github.com/mrbluesky125/marstek_tibber_batterycontrol",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/mrbluesky125/marstek_tibber_batterycontrol/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

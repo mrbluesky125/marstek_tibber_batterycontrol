@@ -1,0 +1,108 @@
+# Beispiel-Dashboard für Home Assistant (Lovelace)
+# Hinweis: Ersetze `<device_prefix>` ggf. durch dein tatsächliches Entity-Präfix,
+# z. B. `marstek_venus_e_3_0_zuhause`.
+
+title: Marstek × Tibber Steuerung
+views:
+  - title: Übersicht & Simulation
+    path: marstek-tibber
+    icon: mdi:battery-sync
+    cards:
+      - type: entities
+        title: Steuerung & Status
+        entities:
+          - entity: switch.<device_prefix>_simulationsmodus_dry_run
+          - entity: switch.<device_prefix>_steuerung_aktiv
+          - entity: sensor.<device_prefix>_geplante_aktion
+          - entity: sensor.<device_prefix>_aktueller_strompreis
+          - entity: sensor.<device_prefix>_break_even_entladepreis
+          - entity: sensor.<device_prefix>_tages_preisspanne
+
+      - type: entities
+        title: Simulation & Ersparnis (Digitaler Zwilling mit Shelly 3EM)
+        entities:
+          - entity: sensor.<device_prefix>_simulierter_akkustand_soc
+          - entity: sensor.<device_prefix>_simulierte_batterieleistung
+          - entity: sensor.<device_prefix>_simulierter_speicher_einkaufspreis
+          - entity: sensor.<device_prefix>_simulierte_tagesersparnis
+          - entity: sensor.<device_prefix>_simulierte_gesamtersparnis
+          - entity: sensor.<device_prefix>_simulierte_ladeenergie
+          - entity: sensor.<device_prefix>_simulierte_entladeenergie
+
+      - type: history-graph
+        title: Simulierter SoC & Strompreis (letzte 24h)
+        hours_to_show: 24
+        entities:
+          - entity: sensor.<device_prefix>_simulierter_akkustand_soc
+            name: Simulierter SoC (%)
+          - entity: sensor.<device_prefix>_aktueller_strompreis
+            name: Tibber-Preis (€/kWh)
+
+      - type: history-graph
+        title: Simulierte Batterieleistung & Tagesersparnis
+        hours_to_show: 24
+        entities:
+          - entity: sensor.<device_prefix>_simulierte_batterieleistung
+            name: Simulierte Leistung (W)
+          - entity: sensor.<device_prefix>_simulierte_tagesersparnis
+            name: Tagesersparnis (€)
+
+      - type: entities
+        title: Parameter (Live-Feintuning)
+        entities:
+          - entity: number.<device_prefix>_minimaler_soc
+          - entity: number.<device_prefix>_maximaler_soc
+          - entity: number.<device_prefix>_max_ladeleistung
+          - entity: number.<device_prefix>_max_entladeleistung
+          - entity: number.<device_prefix>_zyklenkosten
+          - entity: number.<device_prefix>_wirkungsgrad_round_trip
+          - entity: button.<device_prefix>_preise_plan_aktualisieren
+          - entity: button.<device_prefix>_simulation_zurucksetzen
+
+      # Optional: Voraussetzung ist die HACS-Frontend-Karte "apexcharts-card"
+      # Zeigt den kompletten vorausberechneten Preis-, Leistungs- und SoC-Fahrplan!
+      - type: custom:apexcharts-card
+        header:
+          show: true
+          title: Preis- & Lade-/Entlade-Fahrplan (Vorschau)
+        graph_span: 36h
+        span:
+          start: hour
+        now:
+          show: true
+          label: Jetzt
+        yaxis:
+          - id: price
+            decimals: 3
+            apex_config:
+              title:
+                text: "€/kWh"
+          - id: soc
+            opposite: true
+            min: 0
+            max: 100
+            decimals: 0
+            apex_config:
+              title:
+                text: "SoC %"
+        series:
+          - entity: sensor.<device_prefix>_geplante_aktion
+            name: Tibber-Preis
+            yaxis_id: price
+            type: line
+            curve: stepline
+            data_generator: |
+              return (entity.attributes.schedule || []).map((slot) => [
+                new Date(slot.starts_at).getTime(),
+                slot.price
+              ]);
+          - entity: sensor.<device_prefix>_geplante_aktion
+            name: Geplanter SoC
+            yaxis_id: soc
+            type: area
+            opacity: 0.25
+            data_generator: |
+              return (entity.attributes.schedule || []).map((slot) => [
+                new Date(slot.starts_at).getTime(),
+                slot.projected_soc
+              ]);
