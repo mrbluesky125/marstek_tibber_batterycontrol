@@ -3,10 +3,11 @@
 # Anleitung:
 # 1. Ersetze `<device_prefix>` per Suchen & Ersetzen durch dein tatsächliches Entity-Präfix,
 #    z. B. `marstek_venus_e_3_0_zuhause` (zu finden unter Einstellungen -> Geräte -> Marstek Venus E 3.0).
-# 2. Alle Standard-Karten (Kacheln, Verlaufsgraphen, Schaltfenster-Tabelle, Schaltprotokoll)
-#    funktionieren sofort ohne Zusatz-Plugins.
-# 3. Für den Zukunfts-Graph (Preis + grüne Ladebalken + orange Entladebalken + SoC-Kurve)
-#    empfiehlt sich die kostenlose HACS-Frontend-Karte "apexcharts-card".
+# 2. Für den Zukunfts-Graph (Preis + grüne Ladebalken + orange Entladebalken + SoC-Prognose)
+#    und die Live-Verlaufs-Zeitleiste wird die HACS-Karte "Statistics Graph Chart Card"
+#    (https://github.com/cataseven/Statistics-Graph-Chart-Card) verwendet.
+# 3. Alle übrigen Karten (Status, Ersparnis, Schaltfenster-Tabelle, Schaltprotokoll, Parameter)
+#    sind reine Home-Assistant-Standardkarten.
 
 title: Marstek × Tibber
 views:
@@ -22,7 +23,6 @@ views:
         title: Live-Betrieb & Steuerung
         show_header_toggle: false
         entities:
-          - entity: switch.<device_prefix>_simulationsmodus_dry_run
           - entity: switch.<device_prefix>_steuerung_aktiv
           - entity: binary_sensor.<device_prefix>_marstek_erreichbar
           - entity: sensor.<device_prefix>_geplante_aktion
@@ -47,91 +47,84 @@ views:
           - entity: sensor.<device_prefix>_entladene_energie_live
           - entity: sensor.<device_prefix>_heutige_ladezyklen_live
 
-      # 3) ZUKUNFTS-GRAPH (36h Vorschau): Preis + Lade- & Entladefenster + geplanter SoC
-      # Voraussetzung: HACS Frontend -> "ApexCharts Card"
-      - type: custom:apexcharts-card
-        header:
-          show: true
-          title: Zukunftsplan (Preis, Lade-/Entladefenster & SoC)
-        graph_span: 36h
-        span:
-          start: hour
-        now:
-          show: true
-          label: Jetzt
-        apex_config:
-          chart:
-            height: 360
-          legend:
-            show: true
-            position: bottom
-        yaxis:
-          - id: price
-            decimals: 2
-            apex_config:
-              title:
-                text: "€/kWh"
-          - id: power
-            opposite: true
-            min: -2500
-            max: 2500
-            decimals: 0
-            apex_config:
-              title:
-                text: "Leistung (W)"
-          - id: soc
-            show: false
-            min: 0
-            max: 100
-        series:
+      # 3) ZUKUNFTS-GRAPH mit Statistics-Graph-Chart-Card (heute + per ▶ direkt auf morgen!)
+      # Voraussetzung: HACS -> "Home Assistant - Statistics Graph Chart Card"
+      - type: custom:statistics-graph-chart-card
+        card_header: Zukunftsplan (Preis, Lade-/Entladefenster & SoC)
+        card_icon: mdi:battery-clock-outline
+        battery_entity: sensor.<device_prefix>_marstek_akkustand_live
+        height: 300
+        graph_start: day
+        show_full_period: true
+        show_date_picker: true
+        show_now_line: true
+        show_legend: true
+        show_y_axis: true
+        show_y2_axis: true
+        show_y_axis_label: true
+        y_axis_label: "€/kWh"
+        y2_axis_label: "Leistung (W)"
+        lower_bound_secondary: -2500
+        upper_bound_secondary: 2500
+        entities:
           - entity: sensor.<device_prefix>_geplante_aktion
-            name: Tibber-Preis (€/kWh)
-            yaxis_id: price
-            type: line
-            curve: stepline
+            name: Tibber-Preis
+            data_attribute: schedule
+            data_time_field: starts_at
+            data_value_field: price
+            graph_type: step
+            y_axis: primary
+            unit: "€/kWh"
+            decimals: 3
             color: "#3b82f6"
-            stroke_width: 2
-            data_generator: |
-              return (entity.attributes.schedule || []).map((slot) => [
-                new Date(slot.starts_at).getTime(),
-                slot.price
-              ]);
+            line_width: 2.5
+            show_fill: false
+            show_state: false
+            z_index: 3
           - entity: sensor.<device_prefix>_geplante_aktion
-            name: Geplantes Laden (W)
-            yaxis_id: power
-            type: column
+            name: Geplantes Laden
+            data_attribute: schedule
+            data_time_field: starts_at
+            data_value_field: charge_power_w
+            graph_type: bar
+            y_axis: secondary
+            unit: "W"
+            decimals: 0
             color: "#22c55e"
-            opacity: 0.7
-            data_generator: |
-              return (entity.attributes.schedule || []).map((slot) => [
-                new Date(slot.starts_at).getTime(),
-                slot.charge_power_w || 0
-              ]);
+            show_state: false
+            z_index: 2
           - entity: sensor.<device_prefix>_geplante_aktion
-            name: Geplantes Entladen (W)
-            yaxis_id: power
-            type: column
+            name: Geplantes Entladen
+            data_attribute: schedule
+            data_time_field: starts_at
+            data_value_field: discharge_power_w
+            graph_type: bar
+            invert: true
+            y_axis: secondary
+            unit: "W"
+            decimals: 0
             color: "#f97316"
-            opacity: 0.7
-            data_generator: |
-              return (entity.attributes.schedule || []).map((slot) => [
-                new Date(slot.starts_at).getTime(),
-                -(slot.discharge_power_w || 0)
-              ]);
+            show_state: false
+            z_index: 2
           - entity: sensor.<device_prefix>_geplante_aktion
-            name: Prognostizierter SoC (%)
-            yaxis_id: soc
-            type: area
+            name: Prognostizierter SoC
+            data_attribute: schedule
+            data_time_field: starts_at
+            data_value_field: projected_soc
+            graph_type: line
+            y_axis: independent
+            lower_bound: 0
+            upper_bound: 100
+            unit: "%"
+            decimals: 0
             color: "#a855f7"
-            opacity: 0.15
-            stroke_width: 2
-            data_generator: |
-              return (entity.attributes.schedule || []).map((slot) => [
-                new Date(slot.starts_at).getTime(),
-                slot.projected_soc
-              ]);
+            line_width: 2
+            show_fill: true
+            fill_opacity: 0.2
+            show_state: false
+            z_index: 1
 
-      # 4) KOMMENDE SCHALTFENSTER (funktioniert sofort ohne Custom Cards!)
+      # 4) KOMMENDE SCHALTFENSTER (Standard HA Markdown-Karte)
       - type: markdown
         title: Geplante Lade- & Entladefenster (Zukunft)
         content: >
@@ -147,7 +140,7 @@ views:
             {% endfor %}
           {% endif %}
 
-      # 5) SCHALTPROTOKOLL: Wann wurde EIN- und AUS-geschaltet? (ohne Custom Cards!)
+      # 5) SCHALTPROTOKOLL: Wann wurde EIN- und AUS-geschaltet? (Standard HA Markdown-Karte)
       - type: markdown
         title: Schaltprotokoll (Ein-/Ausschalt-Historie)
         content: >
@@ -164,33 +157,60 @@ views:
             {% endfor %}
           {% endif %}
 
-      # 6) VERGANGENHEIT: Ein-/Aus-Zeitleiste (Laden / Entladen)
-      - type: history-graph
-        title: Ein-/Aus-Zeitleiste (letzte 24h)
+      # 6) VERGANGENHEIT: Live-Verlauf + Ein-/Ausschalt-Zeitleisten (State Strips) in einer Karte
+      - type: custom:statistics-graph-chart-card
+        card_header: Live-Verlauf & Schaltzeiten (24h)
+        card_icon: mdi:chart-timeline-variant
+        height: 280
         hours_to_show: 24
-        entities:
-          - entity: binary_sensor.<device_prefix>_ladevorgang_aktiv
-            name: Laden aktiv
-          - entity: binary_sensor.<device_prefix>_entladevorgang_aktiv
-            name: Entladen aktiv
-          - entity: binary_sensor.<device_prefix>_marstek_erreichbar
-            name: Marstek online
-
-      # 7) VERGANGENHEIT: Echter Akkustand, Leistung & Preis
-      - type: history-graph
-        title: Live-Verlauf SoC, Leistung & Ersparnis (24h)
-        hours_to_show: 24
+        show_legend: true
+        show_y_axis: true
+        show_y2_axis: true
+        show_y_axis_label: true
+        y_axis_label: "SoC %"
+        y2_axis_label: "Leistung (W)"
+        lower_bound: 0
+        upper_bound: 100
+        state_strip_titles: true
         entities:
           - entity: sensor.<device_prefix>_marstek_akkustand_live
-            name: Marstek SoC (%)
+            name: Marstek SoC
+            y_axis: primary
+            color: "#a855f7"
+            show_fill: true
+            fill_opacity: 0.15
           - entity: sensor.<device_prefix>_marstek_leistung_live
-            name: Marstek Leistung (W)
+            name: Marstek Leistung
+            y_axis: secondary
+            graph_type: step
+            color: "#22c55e"
           - entity: sensor.<device_prefix>_aktueller_strompreis
-            name: Strompreis (€/kWh)
-          - entity: sensor.<device_prefix>_tagesersparnis_live
-            name: Tagesersparnis Live (€)
+            name: Tibber-Preis
+            y_axis: independent
+            graph_type: step
+            color: "#3b82f6"
+          - entity: binary_sensor.<device_prefix>_ladevorgang_aktiv
+            name: Laden
+            graph_type: state_strip
+            state_map:
+              - value: "on"
+                label: "Laden"
+                color: "#22c55e"
+              - value: "off"
+                label: "Aus"
+                color: "rgba(128,128,128,0.15)"
+          - entity: binary_sensor.<device_prefix>_entladevorgang_aktiv
+            name: Entladen
+            graph_type: state_strip
+            state_map:
+              - value: "on"
+                label: "Entladen"
+                color: "#f97316"
+              - value: "off"
+                label: "Aus"
+                color: "rgba(128,128,128,0.15)"
 
-      # 8) Parameter-Feintuning direkt im Dashboard
+      # 7) Parameter-Feintuning direkt im Dashboard
       - type: entities
         title: Parameter & Aktionen
         entities:
@@ -216,7 +236,6 @@ views:
       - type: entities
         title: Digitaler Zwilling & Simulierte Ersparnis
         entities:
-          - entity: switch.<device_prefix>_simulationsmodus_dry_run
           - entity: sensor.<device_prefix>_simulierter_akkustand_soc
           - entity: sensor.<device_prefix>_simulierte_batterieleistung
           - entity: sensor.<device_prefix>_simulierter_speicher_einkaufspreis
@@ -227,20 +246,32 @@ views:
           - entity: sensor.<device_prefix>_heutige_ladezyklen_simuliert
           - entity: button.<device_prefix>_simulation_zurucksetzen
 
-      - type: history-graph
-        title: Simulierter SoC & Strompreis (24h)
+      - type: custom:statistics-graph-chart-card
+        card_header: Simulierter Verlauf (24h)
+        card_icon: mdi:flask-outline
+        height: 260
         hours_to_show: 24
+        show_legend: true
+        show_y_axis: true
+        show_y2_axis: true
+        show_y_axis_label: true
+        y_axis_label: "SoC %"
+        y2_axis_label: "Leistung (W)"
+        lower_bound: 0
+        upper_bound: 100
         entities:
           - entity: sensor.<device_prefix>_simulierter_akkustand_soc
-            name: Simulierter SoC (%)
-          - entity: sensor.<device_prefix>_aktueller_strompreis
-            name: Tibber-Preis (€/kWh)
-
-      - type: history-graph
-        title: Simulierte Leistung & Tagesersparnis (24h)
-        hours_to_show: 24
-        entities:
+            name: Simulierter SoC
+            y_axis: primary
+            color: "#a855f7"
+            show_fill: true
+            fill_opacity: 0.15
           - entity: sensor.<device_prefix>_simulierte_batterieleistung
-            name: Simulierte Leistung (W)
+            name: Simulierte Leistung
+            y_axis: secondary
+            graph_type: step
+            color: "#22c55e"
           - entity: sensor.<device_prefix>_simulierte_tagesersparnis
-            name: Simulierte Tagesersparnis (€)
+            name: Tagesersparnis
+            y_axis: independent
+            color: "#eab308"

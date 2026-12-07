@@ -64,3 +64,14 @@ def test_all_python_files_parse_cleanly() -> None:
     assert len(py_files) >= 15
     for path in py_files:
         ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def test_brand_icons_exist_and_have_valid_png_headers() -> None:
+    """Verify HA 2026.3+ local brand icons exist as valid PNGs."""
+    brand_dir = COMP / "brand"
+    for filename in ("icon.png", "icon@2x.png", "logo.png", "logo@2x.png"):
+        path = brand_dir / filename
+        assert path.is_file(), f"Missing brand asset: {path}"
+        data = path.read_bytes()
+        # Standard PNG magic bytes
+        assert data[:8] == b"\x89PNG\r\n\x1a\n"

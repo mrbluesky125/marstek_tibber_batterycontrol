@@ -20,7 +20,7 @@ Lokale, preisbasierte Eigensteuerung und Simulation für den **Marstek Venus E 3
 - **Schaltprotokoll & Zukunfts-Visualisierung:**
   - Persistentes Schaltprotokoll (`Letzter Schaltzeitpunkt` + Attribut `history`): zeigt exakt, wann Laden/Entladen ein- und ausgeschaltet wurde (Uhrzeit, Modus `LIVE`/`SIM`, Preis, SoC, Status).
   - Ein-/Aus-Zeitleisten über `binary_sensor` (`Ladevorgang aktiv`, `Entladevorgang aktiv`, `Marstek erreichbar`) sowie Zeitstempel für `Nächster Ladestart` & `Nächster Entladestart`.
-  - Zukunfts-Fahrplan (`schedule` + zusammengefasste `planned_windows`) für **ApexCharts** (Preislinie + grüne Ladebalken + orange Entladebalken + SoC-Kurve) und eine übersichtliche Markdown-Tabelle.
+  - Zukunfts-Fahrplan (`schedule` + zusammengefasste `planned_windows`) direkt kompatibel mit der **[Statistics Graph Chart Card](https://github.com/cataseven/Statistics-Graph-Chart-Card)** (`data_attribute: schedule` – Preislinie, grüne Ladebalken, orange Entladebalken, SoC-Prognose & Date-Picker bis morgen) sowie einer Standard-Markdown-Tabelle.
 - **Digitaler Akku-Zwilling (Dry-Run-Simulation mit Shelly 3EM):**
   - Liest deine bestehende Shelly-3EM-Netzleistungs-Entität in Home Assistant mit und simuliert SoC, Leistung und Ersparnis risikofrei im Trockenlauf.
 - **Lokale WLAN-Anbindung an den Marstek Venus E 3.0 (UDP Open API, Port 30000):**
@@ -63,7 +63,7 @@ Kopiere den Ordner `custom_components/marstek_tibber_batterycontrol` in dein Hom
    - Tibber API Token eingeben
    - Optional: Marstek IP & Port (`30000`) eintragen
    - Optional (empfohlen): Deinen **Shelly 3EM Leistungs-Sensor** (Gesamtleistung in W, z. B. `sensor.shellyem3_total_power`) auswählen.
-4. **Dashboard anlegen:** Eine fertige Vorlage (Standard-History-Graphen + optionale ApexCharts-Fahrplanvorschau) liegt in [`docs/dashboard_example.yaml`](docs/dashboard_example.yaml).
+4. **Dashboard anlegen:** Eine fertige Vorlage für die **[Statistics Graph Chart Card](https://github.com/cataseven/Statistics-Graph-Chart-Card)** (Zukunftsplan mit Preis, Lade-/Entladebalken & SoC sowie Live-Verlauf mit `state_strip` Ein-/Aus-Zeitleisten) liegt in [`docs/dashboard_example.yaml`](docs/dashboard_example.yaml).
 
 ---
 
