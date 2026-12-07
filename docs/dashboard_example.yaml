@@ -1,58 +1,58 @@
-# Home Assistant Dashboard für Marstek Venus E 3.0 × Tibber
+# Home Assistant Dashboard for Marstek Venus E 3.0 x Tibber
 #
-# Anleitung:
-# 1. Ersetze `<device_prefix>` per Suchen & Ersetzen durch dein tatsächliches Entity-Präfix,
-#    z. B. `marstek_venus_e_3_0_zuhause` (zu finden unter Einstellungen -> Geräte -> Marstek Venus E 3.0).
-# 2. Für den Zukunfts-Graph (Preis + grüne Ladebalken + orange Entladebalken + SoC-Prognose)
-#    und die Live-Verlaufs-Zeitleiste wird die HACS-Karte "Statistics Graph Chart Card"
-#    (https://github.com/cataseven/Statistics-Graph-Chart-Card) verwendet.
-# 3. Alle übrigen Karten (Status, Ersparnis, Schaltfenster-Tabelle, Schaltprotokoll, Parameter)
-#    sind reine Home-Assistant-Standardkarten.
+# Setup:
+# 1. Replace `<device_prefix>` with your actual entity prefix, e.g.
+#    `marstek_venus_e_3_0_home` (see Settings -> Devices & Services -> Marstek Venus E 3.0).
+# 2. The future schedule chart (prices + green charge bars + orange discharge bars + SoC curve)
+#    and the 24h live history chart use the HACS "Statistics Graph Chart Card":
+#    https://github.com/cataseven/Statistics-Graph-Chart-Card
+# 3. All other cards (status, savings, planned windows, switching log, controls) use standard
+#    built-in Home Assistant cards.
 
-title: Marstek × Tibber
+title: Marstek x Tibber
 views:
   # ============================================================================
-  # TAB 1: LIVE-BETRIEB, ZUKUNFTSPLAN & SCHALTPROTOKOLL (HAUPTANSICHT)
+  # TAB 1: LIVE OPERATION, FUTURE SCHEDULE & SWITCHING LOG (PRIMARY VIEW)
   # ============================================================================
-  - title: Live-Betrieb & Plan
+  - title: Live & Schedule
     path: marstek-live
     icon: mdi:home-battery
     cards:
-      # 1) Steuerung & Live-Status
+      # 1) Control & Live Status
       - type: entities
-        title: Live-Betrieb & Steuerung
+        title: Live Operation & Status
         show_header_toggle: false
         entities:
-          - entity: switch.<device_prefix>_steuerung_aktiv
-          - entity: binary_sensor.<device_prefix>_marstek_erreichbar
-          - entity: sensor.<device_prefix>_geplante_aktion
-          - entity: sensor.<device_prefix>_marstek_betriebsmodus_live
-          - entity: sensor.<device_prefix>_marstek_akkustand_live
-          - entity: sensor.<device_prefix>_marstek_leistung_live
-          - entity: sensor.<device_prefix>_nachster_ladestart
-          - entity: sensor.<device_prefix>_nachster_entladestart
-          - entity: sensor.<device_prefix>_letzter_schaltzeitpunkt
+          - entity: switch.<device_prefix>_controller_enabled
+          - entity: binary_sensor.<device_prefix>_marstek_connected
+          - entity: sensor.<device_prefix>_planned_action
+          - entity: sensor.<device_prefix>_marstek_operating_mode_live
+          - entity: sensor.<device_prefix>_marstek_battery_soc_live
+          - entity: sensor.<device_prefix>_marstek_battery_power_live
+          - entity: sensor.<device_prefix>_next_charge_start
+          - entity: sensor.<device_prefix>_next_discharge_start
+          - entity: sensor.<device_prefix>_last_switch_time
 
-      # 2) Live-Ersparnis & Preis-Kennzahlen
+      # 2) Live Savings & Pricing Metrics
       - type: entities
-        title: Live-Ersparnis & Strompreise
+        title: Live Savings & Electricity Prices
         entities:
-          - entity: sensor.<device_prefix>_tagesersparnis_live
-          - entity: sensor.<device_prefix>_gesamtersparnis_live
-          - entity: sensor.<device_prefix>_aktueller_strompreis
-          - entity: sensor.<device_prefix>_speicher_einkaufspreis_live
-          - entity: sensor.<device_prefix>_break_even_entladepreis
-          - entity: sensor.<device_prefix>_tages_preisspanne
-          - entity: sensor.<device_prefix>_geladene_energie_live
-          - entity: sensor.<device_prefix>_entladene_energie_live
-          - entity: sensor.<device_prefix>_heutige_ladezyklen_live
+          - entity: sensor.<device_prefix>_daily_savings_live
+          - entity: sensor.<device_prefix>_total_savings_live
+          - entity: sensor.<device_prefix>_current_electricity_price
+          - entity: sensor.<device_prefix>_stored_energy_price_live
+          - entity: sensor.<device_prefix>_break_even_discharge_price
+          - entity: sensor.<device_prefix>_daily_price_spread
+          - entity: sensor.<device_prefix>_charged_energy_live
+          - entity: sensor.<device_prefix>_discharged_energy_live
+          - entity: sensor.<device_prefix>_daily_charge_cycles_live
 
-      # 3) ZUKUNFTS-GRAPH mit Statistics-Graph-Chart-Card (heute + per ▶ direkt auf morgen!)
-      # Voraussetzung: HACS -> "Home Assistant - Statistics Graph Chart Card"
+      # 3) FUTURE SCHEDULE CHART via Statistics-Graph-Chart-Card (today + click '>' for tomorrow)
+      # Requires HACS -> "Home Assistant - Statistics Graph Chart Card"
       - type: custom:statistics-graph-chart-card
-        card_header: Zukunftsplan (Preis, Lade-/Entladefenster & SoC)
+        card_header: Future Schedule (Price, Charge/Discharge Windows & SoC)
         card_icon: mdi:battery-clock-outline
-        battery_entity: sensor.<device_prefix>_marstek_akkustand_live
+        battery_entity: sensor.<device_prefix>_marstek_battery_soc_live
         height: 300
         graph_start: day
         show_full_period: true
@@ -62,27 +62,27 @@ views:
         show_y_axis: true
         show_y2_axis: true
         show_y_axis_label: true
-        y_axis_label: "€/kWh"
-        y2_axis_label: "Leistung (W)"
+        y_axis_label: "EUR/kWh"
+        y2_axis_label: "Power (W)"
         lower_bound_secondary: -2500
         upper_bound_secondary: 2500
         entities:
-          - entity: sensor.<device_prefix>_geplante_aktion
-            name: Tibber-Preis
+          - entity: sensor.<device_prefix>_planned_action
+            name: Tibber Price
             data_attribute: schedule
             data_time_field: starts_at
             data_value_field: price
             graph_type: step
             y_axis: primary
-            unit: "€/kWh"
+            unit: "EUR/kWh"
             decimals: 3
             color: "#3b82f6"
             line_width: 2.5
             show_fill: false
             show_state: false
             z_index: 3
-          - entity: sensor.<device_prefix>_geplante_aktion
-            name: Geplantes Laden
+          - entity: sensor.<device_prefix>_planned_action
+            name: Planned Charge
             data_attribute: schedule
             data_time_field: starts_at
             data_value_field: charge_power_w
@@ -93,8 +93,8 @@ views:
             color: "#22c55e"
             show_state: false
             z_index: 2
-          - entity: sensor.<device_prefix>_geplante_aktion
-            name: Geplantes Entladen
+          - entity: sensor.<device_prefix>_planned_action
+            name: Planned Discharge
             data_attribute: schedule
             data_time_field: starts_at
             data_value_field: discharge_power_w
@@ -106,8 +106,8 @@ views:
             color: "#f97316"
             show_state: false
             z_index: 2
-          - entity: sensor.<device_prefix>_geplante_aktion
-            name: Prognostizierter SoC
+          - entity: sensor.<device_prefix>_planned_action
+            name: Projected SoC
             data_attribute: schedule
             data_time_field: starts_at
             data_value_field: projected_soc
@@ -124,42 +124,42 @@ views:
             show_state: false
             z_index: 1
 
-      # 4) KOMMENDE SCHALTFENSTER (Standard HA Markdown-Karte)
+      # 4) UPCOMING CHARGE & DISCHARGE WINDOWS (Standard HA Markdown Card)
       - type: markdown
-        title: Geplante Lade- & Entladefenster (Zukunft)
+        title: Planned Charge & Discharge Windows (Upcoming)
         content: >
-          {% set windows = state_attr('sensor.<device_prefix>_geplante_aktion', 'planned_windows') or [] %}
+          {% set windows = state_attr('sensor.<device_prefix>_planned_action', 'planned_windows') or [] %}
           {% if windows | length == 0 %}
-            *Aktuell kein lohnendes Lade- oder Entladefenster im bekannten Preis-Horizont (Spread unter Break-Even).*
+            *No profitable charge or discharge window in the known price horizon (spread below break-even).*
           {% else %}
-            | Aktion | Start | Ende | Ø-Preis | Ziel-SoC |
+            | Action | Start | End | Avg Price | Target SoC |
             | :--- | :--- | :--- | ---: | ---: |
             {% for w in windows %}
-            {% set icon = '⚡ Laden' if w.action == 'charge' else '🔋 Entladen' %}
-            | {{ icon }} | {{ as_timestamp(w.starts_at) | timestamp_custom('%d.%m. %H:%M') }} | {{ as_timestamp(w.ends_at) | timestamp_custom('%H:%M') }} | {{ '%.1f' | format(w.avg_price * 100) }} ct | {{ '%.0f' | format(w.target_soc) }} % |
+            {% set icon = '⚡ Charge' if w.action == 'charge' else '🔋 Discharge' %}
+            | {{ icon }} | {{ as_timestamp(w.starts_at) | timestamp_custom('%Y-%m-%d %H:%M') }} | {{ as_timestamp(w.ends_at) | timestamp_custom('%H:%M') }} | {{ '%.1f' | format(w.avg_price * 100) }} ct | {{ '%.0f' | format(w.target_soc) }} % |
             {% endfor %}
           {% endif %}
 
-      # 5) SCHALTPROTOKOLL: Wann wurde EIN- und AUS-geschaltet? (Standard HA Markdown-Karte)
+      # 5) SWITCHING LOG: When did charging/discharging turn ON and OFF?
       - type: markdown
-        title: Schaltprotokoll (Ein-/Ausschalt-Historie)
+        title: Switching Log (ON/OFF History)
         content: >
-          {% set events = state_attr('sensor.<device_prefix>_letzter_schaltzeitpunkt', 'history') or [] %}
+          {% set events = state_attr('sensor.<device_prefix>_last_switch_time', 'history') or [] %}
           {% if events | length == 0 %}
-            *Noch keine Schaltvorgänge protokolliert.*
+            *No switching events recorded yet.*
           {% else %}
-            | Zeit | Modus | Wechsel | Preis | SoC | Gesendet |
+            | Time | Mode | Transition | Price | SoC | Sent |
             | :--- | :--- | :--- | ---: | ---: | :---: |
             {% for ev in events[:15] %}
             {% set badge = '🟢 LIVE' if ev.mode == 'live' else '🧪 SIM' %}
             {% set sent_icon = '✅' if ev.sent else ('—' if ev.mode == 'simulation' else '⚠️') %}
-            | {{ as_timestamp(ev.timestamp) | timestamp_custom('%d.%m. %H:%M') }} | {{ badge }} | `{{ ev.from_action }}` → **`{{ ev.to_action }}`** | {{ ('%.1f ct' | format(ev.price_eur_kwh * 100)) if ev.price_eur_kwh is not none else '—' }} | {{ ('%.0f %%' | format(ev.soc_pct)) if ev.soc_pct is not none else '—' }} | {{ sent_icon }} |
+            | {{ as_timestamp(ev.timestamp) | timestamp_custom('%Y-%m-%d %H:%M') }} | {{ badge }} | `{{ ev.from_action }}` → **`{{ ev.to_action }}`** | {{ ('%.1f ct' | format(ev.price_eur_kwh * 100)) if ev.price_eur_kwh is not none else '—' }} | {{ ('%.0f %%' | format(ev.soc_pct)) if ev.soc_pct is not none else '—' }} | {{ sent_icon }} |
             {% endfor %}
           {% endif %}
 
-      # 6) VERGANGENHEIT: Live-Verlauf + Ein-/Ausschalt-Zeitleisten (State Strips) in einer Karte
+      # 6) PAST 24H: Live History + ON/OFF State Strips in One Card
       - type: custom:statistics-graph-chart-card
-        card_header: Live-Verlauf & Schaltzeiten (24h)
+        card_header: Live History & Switching Strips (24h)
         card_icon: mdi:chart-timeline-variant
         height: 280
         hours_to_show: 24
@@ -168,86 +168,86 @@ views:
         show_y2_axis: true
         show_y_axis_label: true
         y_axis_label: "SoC %"
-        y2_axis_label: "Leistung (W)"
+        y2_axis_label: "Power (W)"
         lower_bound: 0
         upper_bound: 100
         state_strip_titles: true
         entities:
-          - entity: sensor.<device_prefix>_marstek_akkustand_live
+          - entity: sensor.<device_prefix>_marstek_battery_soc_live
             name: Marstek SoC
             y_axis: primary
             color: "#a855f7"
             show_fill: true
             fill_opacity: 0.15
-          - entity: sensor.<device_prefix>_marstek_leistung_live
-            name: Marstek Leistung
+          - entity: sensor.<device_prefix>_marstek_battery_power_live
+            name: Marstek Power
             y_axis: secondary
             graph_type: step
             color: "#22c55e"
-          - entity: sensor.<device_prefix>_aktueller_strompreis
-            name: Tibber-Preis
+          - entity: sensor.<device_prefix>_current_electricity_price
+            name: Tibber Price
             y_axis: independent
             graph_type: step
             color: "#3b82f6"
-          - entity: binary_sensor.<device_prefix>_ladevorgang_aktiv
-            name: Laden
+          - entity: binary_sensor.<device_prefix>_charging_active
+            name: Charging
             graph_type: state_strip
             state_map:
               - value: "on"
-                label: "Laden"
+                label: "Charge"
                 color: "#22c55e"
               - value: "off"
-                label: "Aus"
+                label: "Off"
                 color: "rgba(128,128,128,0.15)"
-          - entity: binary_sensor.<device_prefix>_entladevorgang_aktiv
-            name: Entladen
+          - entity: binary_sensor.<device_prefix>_discharging_active
+            name: Discharging
             graph_type: state_strip
             state_map:
               - value: "on"
-                label: "Entladen"
+                label: "Discharge"
                 color: "#f97316"
               - value: "off"
-                label: "Aus"
+                label: "Off"
                 color: "rgba(128,128,128,0.15)"
 
-      # 7) Parameter-Feintuning direkt im Dashboard
+      # 7) Live Tuning Parameters & Actions
       - type: entities
-        title: Parameter & Aktionen
+        title: Parameters & Actions
         entities:
-          - entity: number.<device_prefix>_batteriespeicher_grosse
-          - entity: number.<device_prefix>_durchschnittlicher_tagesverbrauch
-          - entity: number.<device_prefix>_max_ladezyklen_pro_tag
-          - entity: number.<device_prefix>_minimaler_soc
-          - entity: number.<device_prefix>_maximaler_soc
-          - entity: number.<device_prefix>_max_ladeleistung
-          - entity: number.<device_prefix>_max_entladeleistung
-          - entity: number.<device_prefix>_zyklenkosten
-          - entity: number.<device_prefix>_wirkungsgrad_round_trip
-          - entity: button.<device_prefix>_preise_plan_aktualisieren
-          - entity: button.<device_prefix>_live_statistik_zurucksetzen
+          - entity: number.<device_prefix>_battery_storage_size
+          - entity: number.<device_prefix>_average_daily_consumption
+          - entity: number.<device_prefix>_max_charge_cycles_per_day
+          - entity: number.<device_prefix>_min_soc
+          - entity: number.<device_prefix>_max_soc
+          - entity: number.<device_prefix>_max_charge_power
+          - entity: number.<device_prefix>_max_discharge_power
+          - entity: number.<device_prefix>_cycle_cost
+          - entity: number.<device_prefix>_round_trip_efficiency
+          - entity: button.<device_prefix>_refresh_prices_plan
+          - entity: button.<device_prefix>_reset_live_statistics
 
   # ============================================================================
-  # TAB 2: SIMULATION / DRY-RUN (DIGITALER ZWILLING)
+  # TAB 2: SIMULATION / DRY-RUN (DIGITAL TWIN)
   # ============================================================================
   - title: Simulation (Dry-Run)
     path: marstek-simulation
     icon: mdi:flask-outline
     cards:
       - type: entities
-        title: Digitaler Zwilling & Simulierte Ersparnis
+        title: Digital Twin & Simulated Savings
         entities:
-          - entity: sensor.<device_prefix>_simulierter_akkustand_soc
-          - entity: sensor.<device_prefix>_simulierte_batterieleistung
-          - entity: sensor.<device_prefix>_simulierter_speicher_einkaufspreis
-          - entity: sensor.<device_prefix>_simulierte_tagesersparnis
-          - entity: sensor.<device_prefix>_simulierte_gesamtersparnis
-          - entity: sensor.<device_prefix>_simulierte_ladeenergie
-          - entity: sensor.<device_prefix>_simulierte_entladeenergie
-          - entity: sensor.<device_prefix>_heutige_ladezyklen_simuliert
-          - entity: button.<device_prefix>_simulation_zurucksetzen
+          - entity: sensor.<device_prefix>_simulated_battery_soc
+          - entity: sensor.<device_prefix>_simulated_battery_power
+          - entity: sensor.<device_prefix>_simulated_stored_energy_price
+          - entity: sensor.<device_prefix>_simulated_daily_savings
+          - entity: sensor.<device_prefix>_simulated_total_savings
+          - entity: sensor.<device_prefix>_simulated_charged_energy
+          - entity: sensor.<device_prefix>_simulated_discharged_energy
+          - entity: sensor.<device_prefix>_daily_charge_cycles_simulated
+          - entity: button.<device_prefix>_reset_simulation
 
       - type: custom:statistics-graph-chart-card
-        card_header: Simulierter Verlauf (24h)
+        card_header: Simulated History (24h)
         card_icon: mdi:flask-outline
         height: 260
         hours_to_show: 24
@@ -256,22 +256,22 @@ views:
         show_y2_axis: true
         show_y_axis_label: true
         y_axis_label: "SoC %"
-        y2_axis_label: "Leistung (W)"
+        y2_axis_label: "Power (W)"
         lower_bound: 0
         upper_bound: 100
         entities:
-          - entity: sensor.<device_prefix>_simulierter_akkustand_soc
-            name: Simulierter SoC
+          - entity: sensor.<device_prefix>_simulated_battery_soc
+            name: Simulated SoC
             y_axis: primary
             color: "#a855f7"
             show_fill: true
             fill_opacity: 0.15
-          - entity: sensor.<device_prefix>_simulierte_batterieleistung
-            name: Simulierte Leistung
+          - entity: sensor.<device_prefix>_simulated_battery_power
+            name: Simulated Power
             y_axis: secondary
             graph_type: step
             color: "#22c55e"
-          - entity: sensor.<device_prefix>_simulierte_tagesersparnis
-            name: Tagesersparnis
+          - entity: sensor.<device_prefix>_simulated_daily_savings
+            name: Daily Savings
             y_axis: independent
             color: "#eab308"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "marstek_tibber_batterycontrol"
 NAME = "Marstek Tibber Battery Control"
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 # Config & options keys
 CONF_TIBBER_TOKEN = "tibber_token"

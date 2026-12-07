@@ -34,13 +34,11 @@ def test_manifests_and_hacs_json_valid() -> None:
 
 
 def test_translations_have_identical_keys_and_cover_all_entities() -> None:
-    """Ensure strings.json, en.json and de.json match completely and cover every entity."""
+    """Ensure strings.json and en.json match completely and cover every entity."""
     strings = json.loads((COMP / "strings.json").read_text(encoding="utf-8"))
     en = json.loads((COMP / "translations" / "en.json").read_text(encoding="utf-8"))
-    de = json.loads((COMP / "translations" / "de.json").read_text(encoding="utf-8"))
 
     assert _flatten_keys(strings) == _flatten_keys(en)
-    assert _flatten_keys(en) == _flatten_keys(de)
 
     # Extract all translation_key="..." string literals from platform files via AST
     for platform in ("sensor", "binary_sensor", "switch", "number", "button"):
@@ -52,7 +50,7 @@ def test_translations_have_identical_keys_and_cover_all_entities() -> None:
                 assert isinstance(node.value, ast.Constant)
                 found_keys.add(str(node.value.value))
         assert found_keys, f"Expected translation keys in {platform}.py"
-        translated_keys = set(de["entity"][platform].keys())
+        translated_keys = set(en["entity"][platform].keys())
         assert found_keys <= translated_keys, (
             f"Missing {platform} translations: {found_keys - translated_keys}"
         )

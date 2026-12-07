@@ -197,8 +197,8 @@ def test_invalid_token_raises_auth_error_and_homes_list() -> None:
                         "homes": [
                             {
                                 "id": "abc-123",
-                                "appNickname": "Zuhause",
-                                "address": {"address1": "Musterstr. 1", "city": "Berlin"},
+                                "appNickname": "Home",
+                                "address": {"address1": "Main St 1", "city": "Berlin"},
                                 "currentSubscription": {"status": "running"},
                             }
                         ]
@@ -211,7 +211,7 @@ def test_invalid_token_raises_auth_error_and_homes_list() -> None:
     homes = asyncio.run(good_provider.async_get_homes())
     assert len(homes) == 1
     assert homes[0].home_id == "abc-123"
-    assert homes[0].name == "Zuhause"
+    assert homes[0].name == "Home"
     assert homes[0].has_active_subscription is True
 
 

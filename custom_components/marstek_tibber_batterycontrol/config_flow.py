@@ -419,7 +419,7 @@ class MarstekTibberOptionsFlow(OptionsFlow):
                         options=[
                             {
                                 "value": "auto_self_consumption",
-                                "label": "Auto (Shelly 3EM Zero-Feed / Nulleinspeisung)",
+                                "label": "Auto (Shelly 3EM Zero-Feed Self-Consumption)",
                             },
                             {
                                 "value": "passive_power",
