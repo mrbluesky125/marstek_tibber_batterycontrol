@@ -1,4 +1,4 @@
-"""DataUpdateCoordinator combining Tibber prices, Shelly 3EM load, Marstek UDP, live metering & simulator."""
+"""DataUpdateCoordinator combining Tibber prices, Tibber Pulse Local / Shelly 3EM load, Marstek UDP, live metering & simulator."""
 
 from __future__ import annotations
 
@@ -32,6 +32,10 @@ from .const import (
     CONF_MIN_PROFIT_MARGIN_EUR_KWH,
     CONF_MIN_SOC_PCT,
     CONF_POLL_INTERVAL_SECONDS,
+    CONF_PULSE_API_TOKEN,
+    CONF_PULSE_HOST,
+    CONF_PULSE_NODE_ID,
+    CONF_PULSE_PASSWORD,
     CONF_ROUND_TRIP_EFFICIENCY,
     CONF_SIMULATION_MODE,
     CONF_TIBBER_HOME_ID,
@@ -51,6 +55,7 @@ from .const import (
     DEFAULT_MIN_PROFIT_MARGIN_EUR_KWH,
     DEFAULT_MIN_SOC_PCT,
     DEFAULT_POLL_INTERVAL_SECONDS,
+    DEFAULT_PULSE_NODE_ID,
     DEFAULT_ROUND_TRIP_EFFICIENCY,
     DEFAULT_SIMULATION_MODE,
     DOMAIN,
@@ -68,6 +73,7 @@ from .core.models import (
     OptimizationContext,
     OptimizationPlan,
     PriceSlot,
+    PulseLocalStatus,
     SavingsState,
     SwitchingEvent,
 )
@@ -78,6 +84,7 @@ from .drivers.base import BatteryDriver, BatteryDriverError
 from .drivers.marstek_udp import MarstekUdpDriver
 from .providers.base import PriceProvider, PriceProviderError
 from .providers.tibber import AsyncHttpSession, TibberGraphQLProvider
+from .providers.tibber_pulse_local import TibberPulseLocalClient, normalize_pulse_host
 
 _LOGGER = logging.getLogger(__name__)
 _PERSIST_INTERVAL_SECONDS = 300.0
@@ -92,8 +99,10 @@ class CoordinatorData:
     sim_savings: SavingsState
     live_savings: SavingsState
     config: ControllerConfig
+    pulse_status: PulseLocalStatus = field(default_factory=PulseLocalStatus)
     prices: list[PriceSlot] = field(default_factory=list)
     grid_power_w: float | None = None
+    grid_power_source: str = "none"
     last_command: BatteryCommand | None = None
     switch_history: list[SwitchingEvent] = field(default_factory=list)
     price_resolution: str = "QUARTER_HOURLY"
@@ -106,7 +115,7 @@ class CoordinatorData:
 
 
 class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
-    """Coordinates price fetching, battery telemetry, optimization, live metering and dry-run simulation."""
+    """Coordinates price fetching, local smart meter & battery telemetry, optimization, live metering and dry-run simulation."""
 
     def __init__(
         self,
@@ -117,6 +126,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         strategy: OptimizationStrategy | None = None,
         price_provider: PriceProvider | None = None,
         battery_driver: BatteryDriver | None = None,
+        pulse_client: TibberPulseLocalClient | None = None,
     ) -> None:
         """Initialize the coordinator."""
         self.entry = entry
@@ -129,6 +139,18 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._port = int(self._get_setting(CONF_MARSTEK_PORT, DEFAULT_MARSTEK_PORT))
         self._poll_interval = max(
             15, int(self._get_setting(CONF_POLL_INTERVAL_SECONDS, DEFAULT_POLL_INTERVAL_SECONDS))
+        )
+        self._pulse_host = normalize_pulse_host(
+            str(self._get_setting(CONF_PULSE_HOST, "") or "")
+        )
+        self._pulse_api_token = str(
+            self._get_setting(CONF_PULSE_API_TOKEN, "") or ""
+        ).strip()
+        self._pulse_password = str(
+            self._get_setting(CONF_PULSE_PASSWORD, "") or ""
+        ).strip()
+        self._pulse_node_id = max(
+            1, int(self._get_setting(CONF_PULSE_NODE_ID, DEFAULT_PULSE_NODE_ID))
         )
 
         self.price_provider: PriceProvider = (
@@ -143,6 +165,17 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             battery_driver
             if battery_driver is not None
             else MarstekUdpDriver(host=self._host, port=self._port)
+        )
+        self.pulse_client: TibberPulseLocalClient = (
+            pulse_client
+            if pulse_client is not None
+            else TibberPulseLocalClient(
+                host=self._pulse_host,
+                session=session,  # type: ignore[arg-type]
+                api_token=self._pulse_api_token,
+                password=self._pulse_password,
+                node_id=self._pulse_node_id,
+            )
         )
         self.strategy: OptimizationStrategy = (
             strategy if strategy is not None else SpreadSlotStrategy()
@@ -168,6 +201,11 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             name=f"{DOMAIN}_{entry.entry_id}",
             update_interval=timedelta(seconds=self._poll_interval),
         )
+
+    @property
+    def pulse_enabled(self) -> bool:
+        """Return True when a local Tibber Pulse Bridge is configured."""
+        return self.pulse_client.configured
 
     def _get_setting(self, key: str, default: Any) -> Any:
         """Read a setting from entry.options with fallback to entry.data and default."""
@@ -252,7 +290,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 self.sim_tracker.state.last_power_w = 0.0
 
     def needs_reload_for_options(self, entry: ConfigEntry) -> bool:
-        """Return True if transport/polling parameters changed and require a full reload."""
+        """Return True if transport/polling/Pulse parameters changed and require a full reload."""
         new_host = str(
             entry.options.get(CONF_MARSTEK_HOST, entry.data.get(CONF_MARSTEK_HOST, "")) or ""
         ).strip()
@@ -270,10 +308,38 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 )
             ),
         )
+        new_pulse_host = normalize_pulse_host(
+            str(entry.options.get(CONF_PULSE_HOST, entry.data.get(CONF_PULSE_HOST, "")) or "")
+        )
+        new_pulse_token = str(
+            entry.options.get(
+                CONF_PULSE_API_TOKEN, entry.data.get(CONF_PULSE_API_TOKEN, "")
+            )
+            or ""
+        ).strip()
+        new_pulse_password = str(
+            entry.options.get(
+                CONF_PULSE_PASSWORD, entry.data.get(CONF_PULSE_PASSWORD, "")
+            )
+            or ""
+        ).strip()
+        new_pulse_node_id = max(
+            1,
+            int(
+                entry.options.get(
+                    CONF_PULSE_NODE_ID,
+                    entry.data.get(CONF_PULSE_NODE_ID, DEFAULT_PULSE_NODE_ID),
+                )
+            ),
+        )
         return (
             new_host != self._host
             or new_port != self._port
             or new_poll != self._poll_interval
+            or new_pulse_host != self._pulse_host
+            or new_pulse_token != self._pulse_api_token
+            or new_pulse_password != self._pulse_password
+            or new_pulse_node_id != self._pulse_node_id
         )
 
     async def async_initialize(self) -> None:
@@ -377,7 +443,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         await self.async_request_refresh()
 
     def _read_grid_power_w(self) -> float | None:
-        """Read current house grid power (Watts) from the configured Shelly 3EM entity."""
+        """Read current house grid power (Watts) from the configured HA grid power entity."""
         entity_id = self._get_setting(CONF_GRID_POWER_ENTITY, None)
         if not entity_id:
             return None
@@ -393,6 +459,15 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         if unit.lower() == "kw":
             return value * 1000.0
         return value
+
+    def _resolve_grid_power_w(self, pulse_status: PulseLocalStatus) -> tuple[float | None, str]:
+        """Resolve signed net grid power (W) preferring local Tibber Pulse with HA entity fallback."""
+        if pulse_status.available and pulse_status.total_power_w is not None:
+            return pulse_status.total_power_w, "tibber_pulse_local"
+        entity_power_w = self._read_grid_power_w()
+        if entity_power_w is not None:
+            return entity_power_w, "grid_power_entity"
+        return None, "none"
 
     def _record_switch_event_if_changed(
         self,
@@ -436,7 +511,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         return True
 
     async def _async_update_data(self) -> CoordinatorData:
-        """Fetch Tibber prices & Marstek status, run optimizer, step active tracker & apply control."""
+        """Fetch Tibber prices, local Pulse & Marstek status, run optimizer, step active tracker & apply control."""
         now = dt_util.now()
         self.reload_runtime_config()
         cfg = self.runtime_config
@@ -456,7 +531,8 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             raise UpdateFailed(f"Failed to fetch Tibber prices: {err}") from err
 
         battery_status = await self.battery_driver.async_get_status()
-        grid_power_w = self._read_grid_power_w()
+        pulse_status = await self.pulse_client.async_get_status()
+        grid_power_w, grid_power_source = self._resolve_grid_power_w(pulse_status)
 
         current_price_slot = next((s for s in prices if s.contains(now)), None)
         ref_price = (
@@ -517,7 +593,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             )
 
         last_command: BatteryCommand | None = None
-        last_error: str | None = battery_status.last_error
+        last_error: str | None = battery_status.last_error or pulse_status.last_error
         try:
             last_command = await self.battery_driver.async_apply_action(
                 action=plan.current_action,
@@ -547,8 +623,10 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             sim_savings=self.sim_tracker.state,
             live_savings=self.live_tracker.state,
             config=cfg,
+            pulse_status=pulse_status,
             prices=prices,
             grid_power_w=grid_power_w,
+            grid_power_source=grid_power_source,
             last_command=last_command,
             switch_history=list(self.switch_history),
             price_resolution=str(resolution),

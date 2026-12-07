@@ -13,7 +13,16 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, UnitOfEnergy, UnitOfPower
+from homeassistant.const import (
+    PERCENTAGE,
+    SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+    EntityCategory,
+    UnitOfElectricCurrent,
+    UnitOfElectricPotential,
+    UnitOfEnergy,
+    UnitOfFrequency,
+    UnitOfPower,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -56,6 +65,7 @@ def _planned_action_attrs(data: CoordinatorData) -> dict[str, Any]:
             plan.next_discharge_start.isoformat() if plan.next_discharge_start else None
         ),
         "grid_power_w": round(data.grid_power_w, 1) if data.grid_power_w is not None else None,
+        "grid_power_source": data.grid_power_source,
         "planned_windows": [w.to_dict() for w in plan.windows],
         "schedule": [slot.to_chart_dict() for slot in plan.slots],
     }
@@ -90,13 +100,17 @@ def _current_price_attrs(data: CoordinatorData) -> dict[str, Any]:
     }
 
 
-def _savings_attrs(s: SavingsState, grid_power_w: float | None) -> dict[str, Any]:
+def _savings_attrs(
+    s: SavingsState, grid_power_w: float | None, grid_power_source: str = "none"
+) -> dict[str, Any]:
     return {
         "daily_cost_without_battery_eur": round(s.daily_cost_without_battery_eur, 4),
         "daily_cost_with_battery_eur": round(s.daily_cost_with_battery_eur, 4),
         "daily_charged_kwh": round(s.daily_charged_kwh, 3),
         "daily_discharged_kwh": round(s.daily_discharged_kwh, 3),
         "avg_stored_price_eur_kwh": round(s.avg_stored_price_eur_kwh, 5),
+        "grid_power_w": round(grid_power_w, 1) if grid_power_w is not None else None,
+        "grid_power_source": grid_power_source,
         "shelly_grid_power_w": (
             round(grid_power_w, 1) if grid_power_w is not None else None
         ),
@@ -124,6 +138,32 @@ def _marstek_status_attrs(data: CoordinatorData) -> dict[str, Any]:
         "capacity_wh": b.capacity_wh,
         "last_error": b.last_error,
     }
+
+
+def _pulse_status_attrs(data: CoordinatorData) -> dict[str, Any]:
+    p = data.pulse_status
+    attrs: dict[str, Any] = {
+        "available": p.available,
+        "protocol": p.protocol,
+        "meter_serial": p.meter_serial,
+        "bridge_fw_version": p.bridge_fw_version,
+        "node_eui": p.node_eui,
+        "power_l1_w": p.power_l1_w,
+        "power_l2_w": p.power_l2_w,
+        "power_l3_w": p.power_l3_w,
+        "voltage_l1_v": p.voltage_l1_v,
+        "voltage_l2_v": p.voltage_l2_v,
+        "voltage_l3_v": p.voltage_l3_v,
+        "current_l1_a": p.current_l1_a,
+        "current_l2_a": p.current_l2_a,
+        "current_l3_a": p.current_l3_a,
+        "frequency_hz": p.frequency_hz,
+        "total_import_kwh": p.total_import_kwh,
+        "total_export_kwh": p.total_export_kwh,
+        "obis_count": len(p.obis_values),
+        "last_error": p.last_error,
+    }
+    return attrs
 
 
 SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
@@ -251,7 +291,9 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         suggested_display_precision=2,
         icon="mdi:piggy-bank",
         value_fn=lambda d: round(d.live_savings.daily_savings_eur, 4),
-        attrs_fn=lambda d: _savings_attrs(d.live_savings, d.grid_power_w),
+        attrs_fn=lambda d: _savings_attrs(
+            d.live_savings, d.grid_power_w, d.grid_power_source
+        ),
     ),
     MarstekTibberSensorDescription(
         key="live_total_savings",
@@ -333,7 +375,9 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         suggested_display_precision=2,
         icon="mdi:piggy-bank-outline",
         value_fn=lambda d: round(d.sim_savings.daily_savings_eur, 4),
-        attrs_fn=lambda d: _savings_attrs(d.sim_savings, d.grid_power_w),
+        attrs_fn=lambda d: _savings_attrs(
+            d.sim_savings, d.grid_power_w, d.grid_power_source
+        ),
     ),
     MarstekTibberSensorDescription(
         key="simulated_total_savings",
@@ -379,6 +423,171 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
     ),
 )
 
+# --- Optional Tibber Pulse Local Smart Meter Sensors (registered when Pulse Bridge is configured) ---
+PULSE_SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
+    MarstekTibberSensorDescription(
+        key="pulse_grid_power",
+        translation_key="pulse_grid_power",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+        icon="mdi:meter-electric",
+        value_fn=lambda d: d.pulse_status.total_power_w,
+        attrs_fn=_pulse_status_attrs,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_power_l1",
+        translation_key="pulse_power_l1",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+        icon="mdi:meter-electric",
+        value_fn=lambda d: d.pulse_status.power_l1_w,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_power_l2",
+        translation_key="pulse_power_l2",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+        icon="mdi:meter-electric",
+        value_fn=lambda d: d.pulse_status.power_l2_w,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_power_l3",
+        translation_key="pulse_power_l3",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+        icon="mdi:meter-electric",
+        value_fn=lambda d: d.pulse_status.power_l3_w,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_voltage_l1",
+        translation_key="pulse_voltage_l1",
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+        icon="mdi:lightning-bolt",
+        value_fn=lambda d: d.pulse_status.voltage_l1_v,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_voltage_l2",
+        translation_key="pulse_voltage_l2",
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+        icon="mdi:lightning-bolt",
+        value_fn=lambda d: d.pulse_status.voltage_l2_v,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_voltage_l3",
+        translation_key="pulse_voltage_l3",
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+        icon="mdi:lightning-bolt",
+        value_fn=lambda d: d.pulse_status.voltage_l3_v,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_current_l1",
+        translation_key="pulse_current_l1",
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        suggested_display_precision=2,
+        icon="mdi:current-ac",
+        value_fn=lambda d: d.pulse_status.current_l1_a,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_current_l2",
+        translation_key="pulse_current_l2",
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        suggested_display_precision=2,
+        icon="mdi:current-ac",
+        value_fn=lambda d: d.pulse_status.current_l2_a,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_current_l3",
+        translation_key="pulse_current_l3",
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        suggested_display_precision=2,
+        icon="mdi:current-ac",
+        value_fn=lambda d: d.pulse_status.current_l3_a,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_frequency",
+        translation_key="pulse_frequency",
+        device_class=SensorDeviceClass.FREQUENCY,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfFrequency.HERTZ,
+        suggested_display_precision=2,
+        icon="mdi:sine-wave",
+        value_fn=lambda d: d.pulse_status.frequency_hz,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_import_total",
+        translation_key="pulse_import_total",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=3,
+        icon="mdi:home-import-outline",
+        value_fn=lambda d: d.pulse_status.total_import_kwh,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_export_total",
+        translation_key="pulse_export_total",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=3,
+        icon="mdi:home-export-outline",
+        value_fn=lambda d: d.pulse_status.total_export_kwh,
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_battery",
+        translation_key="pulse_battery",
+        device_class=SensorDeviceClass.BATTERY,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        suggested_display_precision=0,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda d: d.pulse_status.battery_pct,
+        attrs_fn=lambda d: {
+            "battery_voltage_v": d.pulse_status.battery_voltage_v,
+        },
+    ),
+    MarstekTibberSensorDescription(
+        key="pulse_signal_strength",
+        translation_key="pulse_signal_strength",
+        device_class=SensorDeviceClass.SIGNAL_STRENGTH,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+        suggested_display_precision=0,
+        icon="mdi:wifi",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda d: d.pulse_status.rssi_dbm,
+        attrs_fn=lambda d: {
+            "lqi": d.pulse_status.lqi,
+            "pdr_pct": d.pulse_status.pdr_pct,
+            "node_temperature_c": d.pulse_status.node_temperature_c,
+            "bridge_fw_version": d.pulse_status.bridge_fw_version,
+        },
+    ),
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -387,9 +596,12 @@ async def async_setup_entry(
 ) -> None:
     """Register all sensor entities for the config entry."""
     coordinator: MarstekTibberCoordinator = hass.data[DOMAIN][entry.entry_id]
+    descriptions: list[MarstekTibberSensorDescription] = list(SENSOR_DESCRIPTIONS)
+    if coordinator.pulse_enabled:
+        descriptions.extend(PULSE_SENSOR_DESCRIPTIONS)
     async_add_entities(
         MarstekTibberSensor(coordinator, description)
-        for description in SENSOR_DESCRIPTIONS
+        for description in descriptions
     )
 
 

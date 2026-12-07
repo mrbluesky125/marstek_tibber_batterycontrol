@@ -1,4 +1,4 @@
-"""Dynamic electricity price providers."""
+"""Dynamic electricity price and local smart meter providers."""
 
 from .base import (
     PriceHome,
@@ -8,6 +8,13 @@ from .base import (
     PriceProviderError,
 )
 from .tibber import TibberGraphQLProvider
+from .tibber_pulse_local import (
+    PulseLocalAuthError,
+    PulseLocalConnectionError,
+    PulseLocalError,
+    PulseLocalParseError,
+    TibberPulseLocalClient,
+)
 
 __all__ = [
     "PriceHome",
@@ -15,5 +22,10 @@ __all__ = [
     "PriceProviderAuthError",
     "PriceProviderConnectionError",
     "PriceProviderError",
+    "PulseLocalAuthError",
+    "PulseLocalConnectionError",
+    "PulseLocalError",
+    "PulseLocalParseError",
     "TibberGraphQLProvider",
+    "TibberPulseLocalClient",
 ]

@@ -3,10 +3,11 @@
 # Setup:
 # 1. Replace `<device_prefix>` with your actual entity prefix, e.g.
 #    `marstek_venus_e_3_0_home` (see Settings -> Devices & Services -> Marstek Venus E 3.0).
-# 2. The future schedule chart (prices + green charge bars + orange discharge bars + SoC curve)
-#    and the 24h live history chart use the HACS "Statistics Graph Chart Card":
-#    https://github.com/cataseven/Statistics-Graph-Chart-Card
-# 3. All other cards (status, savings, planned windows, switching log, controls) use standard
+# 2. The future schedule chart (prices + shaded green charge & orange discharge step areas + SoC),
+#    the 24h live history chart, and the optional 3-phase smart meter charts use the HACS
+#    "Statistics Graph Chart Card": https://github.com/cataseven/Statistics-Graph-Chart-Card
+# 3. Tab 3 ("Grid & Phases") requires a local Tibber Pulse Bridge configured in the integration.
+# 4. All other cards (status, savings, planned windows, switching log, controls) use standard
 #    built-in Home Assistant cards.
 
 title: Marstek x Tibber
@@ -80,32 +81,7 @@ views:
             line_width: 2.5
             show_fill: false
             show_state: false
-            z_index: 3
-          - entity: sensor.<device_prefix>_planned_action
-            name: Planned Charge
-            data_attribute: schedule
-            data_time_field: starts_at
-            data_value_field: charge_power_w
-            graph_type: bar
-            y_axis: secondary
-            unit: "W"
-            decimals: 0
-            color: "#22c55e"
-            show_state: false
-            z_index: 2
-          - entity: sensor.<device_prefix>_planned_action
-            name: Planned Discharge
-            data_attribute: schedule
-            data_time_field: starts_at
-            data_value_field: discharge_power_w
-            graph_type: bar
-            invert: true
-            y_axis: secondary
-            unit: "W"
-            decimals: 0
-            color: "#f97316"
-            show_state: false
-            z_index: 2
+            z_index: 4
           - entity: sensor.<device_prefix>_planned_action
             name: Projected SoC
             data_attribute: schedule
@@ -119,10 +95,43 @@ views:
             decimals: 0
             color: "#a855f7"
             line_width: 2
-            show_fill: true
-            fill_opacity: 0.2
+            line_style: dashed
+            show_fill: false
             show_state: false
-            z_index: 1
+            z_index: 3
+          - entity: sensor.<device_prefix>_planned_action
+            name: Planned Charge
+            data_attribute: schedule
+            data_time_field: starts_at
+            data_value_field: charge_power_w
+            graph_type: step
+            y_axis: secondary
+            unit: "W"
+            decimals: 0
+            color: "#22c55e"
+            show_line: false
+            show_fill: true
+            gradient: true
+            fill_opacity: 0.55
+            show_state: false
+            z_index: 2
+          - entity: sensor.<device_prefix>_planned_action
+            name: Planned Discharge
+            data_attribute: schedule
+            data_time_field: starts_at
+            data_value_field: discharge_power_w
+            graph_type: step
+            invert: true
+            y_axis: secondary
+            unit: "W"
+            decimals: 0
+            color: "#f97316"
+            show_line: false
+            show_fill: true
+            gradient: true
+            fill_opacity: 0.55
+            show_state: false
+            z_index: 2
 
       # 4) UPCOMING CHARGE & DISCHARGE WINDOWS (Standard HA Markdown Card)
       - type: markdown
@@ -275,3 +284,95 @@ views:
             name: Daily Savings
             y_axis: independent
             color: "#eab308"
+
+  # ============================================================================
+  # TAB 3: GRID & PHASES (OPTIONAL - TIBBER PULSE LOCAL BRIDGE)
+  # ============================================================================
+  - title: Grid & Phases
+    path: marstek-grid-phases
+    icon: mdi:transmission-tower
+    cards:
+      - type: entities
+        title: Tibber Pulse Local – Live Smart Meter
+        show_header_toggle: false
+        entities:
+          - entity: binary_sensor.<device_prefix>_tibber_pulse_connected
+          - entity: sensor.<device_prefix>_grid_power_pulse_local
+          - entity: sensor.<device_prefix>_grid_power_l1_pulse_local
+          - entity: sensor.<device_prefix>_grid_power_l2_pulse_local
+          - entity: sensor.<device_prefix>_grid_power_l3_pulse_local
+          - entity: sensor.<device_prefix>_grid_voltage_l1_pulse_local
+          - entity: sensor.<device_prefix>_grid_voltage_l2_pulse_local
+          - entity: sensor.<device_prefix>_grid_voltage_l3_pulse_local
+          - entity: sensor.<device_prefix>_grid_current_l1_pulse_local
+          - entity: sensor.<device_prefix>_grid_current_l2_pulse_local
+          - entity: sensor.<device_prefix>_grid_current_l3_pulse_local
+          - entity: sensor.<device_prefix>_grid_frequency_pulse_local
+          - entity: sensor.<device_prefix>_grid_import_total_pulse_local
+          - entity: sensor.<device_prefix>_grid_export_total_pulse_local
+          - entity: sensor.<device_prefix>_tibber_pulse_battery
+          - entity: sensor.<device_prefix>_tibber_pulse_signal_strength
+
+      - type: custom:statistics-graph-chart-card
+        card_header: Grid Power & Phases L1 / L2 / L3 (24h)
+        card_icon: mdi:meter-electric
+        height: 280
+        hours_to_show: 24
+        show_legend: true
+        show_y_axis: true
+        show_y_axis_label: true
+        y_axis_label: "Power (W)"
+        entities:
+          - entity: sensor.<device_prefix>_grid_power_pulse_local
+            name: Total Power
+            y_axis: primary
+            color: "#3b82f6"
+            line_width: 2.5
+            show_fill: true
+            fill_opacity: 0.12
+          - entity: sensor.<device_prefix>_grid_power_l1_pulse_local
+            name: Phase L1
+            y_axis: primary
+            color: "#ef4444"
+            line_width: 1.5
+            show_fill: false
+          - entity: sensor.<device_prefix>_grid_power_l2_pulse_local
+            name: Phase L2
+            y_axis: primary
+            color: "#22c55e"
+            line_width: 1.5
+            show_fill: false
+          - entity: sensor.<device_prefix>_grid_power_l3_pulse_local
+            name: Phase L3
+            y_axis: primary
+            color: "#f59e0b"
+            line_width: 1.5
+            show_fill: false
+
+      - type: custom:statistics-graph-chart-card
+        card_header: Phase Voltages L1 / L2 / L3 (24h)
+        card_icon: mdi:sine-wave
+        height: 240
+        hours_to_show: 24
+        show_legend: true
+        show_y_axis: true
+        show_y_axis_label: true
+        y_axis_label: "Voltage (V)"
+        lower_bound: 215
+        upper_bound: 245
+        entities:
+          - entity: sensor.<device_prefix>_grid_voltage_l1_pulse_local
+            name: Voltage L1
+            y_axis: primary
+            color: "#ef4444"
+            show_fill: false
+          - entity: sensor.<device_prefix>_grid_voltage_l2_pulse_local
+            name: Voltage L2
+            y_axis: primary
+            color: "#22c55e"
+            show_fill: false
+          - entity: sensor.<device_prefix>_grid_voltage_l3_pulse_local
+            name: Voltage L3
+            y_axis: primary
+            color: "#f59e0b"
+            show_fill: false

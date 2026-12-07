@@ -74,6 +74,40 @@ class BatteryStatus:
 
 
 @dataclass(slots=True)
+class PulseLocalStatus:
+    """Measured live smart meter & bridge status from a local Tibber Pulse Bridge."""
+
+    configured: bool = False
+    available: bool = False
+    # Unified sign convention: positive = importing from grid, negative = exporting
+    total_power_w: float | None = None
+    power_l1_w: float | None = None
+    power_l2_w: float | None = None
+    power_l3_w: float | None = None
+    voltage_l1_v: float | None = None
+    voltage_l2_v: float | None = None
+    voltage_l3_v: float | None = None
+    current_l1_a: float | None = None
+    current_l2_a: float | None = None
+    current_l3_a: float | None = None
+    frequency_hz: float | None = None
+    total_import_kwh: float | None = None
+    total_export_kwh: float | None = None
+    meter_serial: str | None = None
+    bridge_fw_version: str | None = None
+    node_eui: str | None = None
+    battery_voltage_v: float | None = None
+    battery_pct: int | None = None
+    node_temperature_c: float | None = None
+    rssi_dbm: float | None = None
+    lqi: float | None = None
+    pdr_pct: float | None = None
+    protocol: str | None = None
+    obis_values: dict[str, Any] = field(default_factory=dict)
+    last_error: str | None = None
+
+
+@dataclass(slots=True)
 class ControllerConfig:
     """Runtime configuration parameters for optimization and simulation."""
 

@@ -51,6 +51,16 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[MarstekTibberBinarySensorDescription, ...] = (
     ),
 )
 
+PULSE_BINARY_SENSOR_DESCRIPTIONS: tuple[MarstekTibberBinarySensorDescription, ...] = (
+    MarstekTibberBinarySensorDescription(
+        key="pulse_connected",
+        translation_key="pulse_connected",
+        device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        icon="mdi:lan-connect",
+        is_on_fn=lambda d: d.pulse_status.available,
+    ),
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -59,9 +69,14 @@ async def async_setup_entry(
 ) -> None:
     """Register binary sensor entities for the config entry."""
     coordinator: MarstekTibberCoordinator = hass.data[DOMAIN][entry.entry_id]
+    descriptions: list[MarstekTibberBinarySensorDescription] = list(
+        BINARY_SENSOR_DESCRIPTIONS
+    )
+    if coordinator.pulse_enabled:
+        descriptions.extend(PULSE_BINARY_SENSOR_DESCRIPTIONS)
     async_add_entities(
         MarstekTibberBinarySensor(coordinator, description)
-        for description in BINARY_SENSOR_DESCRIPTIONS
+        for description in descriptions
     )
 
 

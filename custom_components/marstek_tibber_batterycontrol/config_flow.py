@@ -41,6 +41,10 @@ from .const import (
     CONF_MIN_PROFIT_MARGIN_EUR_KWH,
     CONF_MIN_SOC_PCT,
     CONF_POLL_INTERVAL_SECONDS,
+    CONF_PULSE_API_TOKEN,
+    CONF_PULSE_HOST,
+    CONF_PULSE_NODE_ID,
+    CONF_PULSE_PASSWORD,
     CONF_ROUND_TRIP_EFFICIENCY,
     CONF_SIMULATION_MODE,
     CONF_TIBBER_HOME_ID,
@@ -60,6 +64,7 @@ from .const import (
     DEFAULT_MIN_PROFIT_MARGIN_EUR_KWH,
     DEFAULT_MIN_SOC_PCT,
     DEFAULT_POLL_INTERVAL_SECONDS,
+    DEFAULT_PULSE_NODE_ID,
     DEFAULT_ROUND_TRIP_EFFICIENCY,
     DEFAULT_SIMULATION_MODE,
     DOMAIN,
@@ -73,8 +78,53 @@ from .providers.base import (
     PriceProviderError,
 )
 from .providers.tibber import TibberGraphQLProvider
+from .providers.tibber_pulse_local import (
+    PulseLocalAuthError,
+    PulseLocalConnectionError,
+    PulseLocalError,
+    PulseLocalParseError,
+    TibberPulseLocalClient,
+    normalize_pulse_host,
+)
 
 _LOGGER = logging.getLogger(__name__)
+
+
+async def _async_validate_pulse_settings(
+    *,
+    session: Any,
+    host: str,
+    api_token: str,
+    password: str,
+    node_id: int,
+) -> str | None:
+    """Validate optional Tibber Pulse Local settings; return translation error key or None."""
+    if not host:
+        return None
+    if not api_token and not password:
+        return "missing_pulse_credentials"
+
+    client = TibberPulseLocalClient(
+        host=host,
+        session=session,
+        api_token=api_token,
+        password=password,
+        node_id=node_id,
+        timeout_s=6.0,
+        max_retries=2,
+    )
+    try:
+        await client.async_test_connection()
+    except PulseLocalAuthError as err:
+        _LOGGER.warning("Tibber Pulse Local auth failed at %s: %s", host, err)
+        return "invalid_pulse_auth"
+    except PulseLocalParseError as err:
+        _LOGGER.warning("Tibber Pulse Local returned unreadable data at %s: %s", host, err)
+        return "pulse_no_data"
+    except (PulseLocalConnectionError, PulseLocalError) as err:
+        _LOGGER.warning("Tibber Pulse Local not reachable at %s: %s", host, err)
+        return "cannot_connect_pulse"
+    return None
 
 
 class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -98,6 +148,12 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
             host = str(user_input.get(CONF_MARSTEK_HOST, "") or "").strip()
             port = int(user_input.get(CONF_MARSTEK_PORT, DEFAULT_MARSTEK_PORT))
             grid_entity = user_input.get(CONF_GRID_POWER_ENTITY) or ""
+            pulse_host = normalize_pulse_host(str(user_input.get(CONF_PULSE_HOST, "") or ""))
+            pulse_api_token = str(user_input.get(CONF_PULSE_API_TOKEN, "") or "").strip()
+            pulse_password = str(user_input.get(CONF_PULSE_PASSWORD, "") or "").strip()
+            pulse_node_id = max(
+                1, int(user_input.get(CONF_PULSE_NODE_ID, DEFAULT_PULSE_NODE_ID))
+            )
 
             session = async_get_clientsession(self.hass)
             provider = TibberGraphQLProvider(access_token=token, session=session)
@@ -129,12 +185,28 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
                     )
                     errors["base"] = "cannot_connect_marstek"
 
+            # Optional reachability & decode check if user entered a Tibber Pulse Bridge host
+            if not errors and pulse_host:
+                pulse_err = await _async_validate_pulse_settings(
+                    session=session,
+                    host=pulse_host,
+                    api_token=pulse_api_token,
+                    password=pulse_password,
+                    node_id=pulse_node_id,
+                )
+                if pulse_err:
+                    errors["base"] = pulse_err
+
             if not errors:
                 self._user_input = {
                     CONF_TIBBER_TOKEN: token,
                     CONF_MARSTEK_HOST: host,
                     CONF_MARSTEK_PORT: port,
                     CONF_GRID_POWER_ENTITY: str(grid_entity) if grid_entity else "",
+                    CONF_PULSE_HOST: pulse_host,
+                    CONF_PULSE_API_TOKEN: pulse_api_token,
+                    CONF_PULSE_PASSWORD: pulse_password,
+                    CONF_PULSE_NODE_ID: pulse_node_id,
                 }
                 self._homes = homes
                 if len(homes) == 1:
@@ -158,6 +230,22 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
                 ),
                 vol.Optional(CONF_GRID_POWER_ENTITY): EntitySelector(
                     EntitySelectorConfig(domain="sensor", device_class="power")
+                ),
+                vol.Optional(CONF_PULSE_HOST, default=""): TextSelector(
+                    TextSelectorConfig(type=TextSelectorType.TEXT)
+                ),
+                vol.Optional(CONF_PULSE_API_TOKEN, default=""): TextSelector(
+                    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                ),
+                vol.Optional(CONF_PULSE_PASSWORD, default=""): TextSelector(
+                    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                ),
+                vol.Optional(
+                    CONF_PULSE_NODE_ID, default=DEFAULT_PULSE_NODE_ID
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=1, max=25, step=1, mode=NumberSelectorMode.BOX
+                    )
                 ),
             }
         )
@@ -233,7 +321,7 @@ class MarstekTibberConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class MarstekTibberOptionsFlow(OptionsFlow):
-    """Allow tuning hardware, Shelly 3EM entity, economics and simulation settings in UI."""
+    """Allow tuning hardware, Tibber Pulse Local, Shelly 3EM entity, economics and simulation settings in UI."""
 
     def _current(self, key: str, default: Any) -> Any:
         if key in self.config_entry.options:
@@ -246,6 +334,8 @@ class MarstekTibberOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Display and save the options form."""
+        errors: dict[str, str] = {}
+
         if user_input is not None:
             merged = dict(self.config_entry.options)
             merged.update(user_input)
@@ -253,6 +343,17 @@ class MarstekTibberOptionsFlow(OptionsFlow):
             merged[CONF_MARSTEK_PORT] = int(
                 merged.get(CONF_MARSTEK_PORT, DEFAULT_MARSTEK_PORT)
             )
+            new_pulse_host = normalize_pulse_host(str(merged.get(CONF_PULSE_HOST, "") or ""))
+            new_pulse_token = str(merged.get(CONF_PULSE_API_TOKEN, "") or "").strip()
+            new_pulse_password = str(merged.get(CONF_PULSE_PASSWORD, "") or "").strip()
+            new_pulse_node_id = max(
+                1, int(merged.get(CONF_PULSE_NODE_ID, DEFAULT_PULSE_NODE_ID))
+            )
+            merged[CONF_PULSE_HOST] = new_pulse_host
+            merged[CONF_PULSE_API_TOKEN] = new_pulse_token
+            merged[CONF_PULSE_PASSWORD] = new_pulse_password
+            merged[CONF_PULSE_NODE_ID] = new_pulse_node_id
+
             merged[CONF_MAX_CHARGE_CYCLES_PER_DAY] = int(
                 round(
                     float(
@@ -268,7 +369,36 @@ class MarstekTibberOptionsFlow(OptionsFlow):
             )
             if CONF_GRID_POWER_ENTITY not in user_input:
                 merged[CONF_GRID_POWER_ENTITY] = ""
-            return self.async_create_entry(title="", data=merged)
+
+            prev_pulse_host = normalize_pulse_host(str(self._current(CONF_PULSE_HOST, "") or ""))
+            prev_pulse_token = str(self._current(CONF_PULSE_API_TOKEN, "") or "").strip()
+            prev_pulse_password = str(self._current(CONF_PULSE_PASSWORD, "") or "").strip()
+            prev_pulse_node_id = max(
+                1, int(self._current(CONF_PULSE_NODE_ID, DEFAULT_PULSE_NODE_ID))
+            )
+            pulse_changed = (
+                new_pulse_host != prev_pulse_host
+                or new_pulse_token != prev_pulse_token
+                or new_pulse_password != prev_pulse_password
+                or new_pulse_node_id != prev_pulse_node_id
+            )
+
+            if new_pulse_host and not (new_pulse_token or new_pulse_password):
+                errors["base"] = "missing_pulse_credentials"
+            elif new_pulse_host and pulse_changed:
+                session = async_get_clientsession(self.hass)
+                pulse_err = await _async_validate_pulse_settings(
+                    session=session,
+                    host=new_pulse_host,
+                    api_token=new_pulse_token,
+                    password=new_pulse_password,
+                    node_id=new_pulse_node_id,
+                )
+                if pulse_err:
+                    errors["base"] = pulse_err
+
+            if not errors:
+                return self.async_create_entry(title="", data=merged)
 
         current_grid_entity = self._current(CONF_GRID_POWER_ENTITY, "")
         grid_field = (
@@ -297,6 +427,26 @@ class MarstekTibberOptionsFlow(OptionsFlow):
                 ),
                 grid_field: EntitySelector(
                     EntitySelectorConfig(domain="sensor", device_class="power")
+                ),
+                vol.Optional(
+                    CONF_PULSE_HOST,
+                    default=str(self._current(CONF_PULSE_HOST, "") or ""),
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+                vol.Optional(
+                    CONF_PULSE_API_TOKEN,
+                    default=str(self._current(CONF_PULSE_API_TOKEN, "") or ""),
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
+                vol.Optional(
+                    CONF_PULSE_PASSWORD,
+                    default=str(self._current(CONF_PULSE_PASSWORD, "") or ""),
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
+                vol.Required(
+                    CONF_PULSE_NODE_ID,
+                    default=int(self._current(CONF_PULSE_NODE_ID, DEFAULT_PULSE_NODE_ID)),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=1, max=25, step=1, mode=NumberSelectorMode.BOX
+                    )
                 ),
                 vol.Required(
                     CONF_CAPACITY_KWH,
@@ -423,7 +573,7 @@ class MarstekTibberOptionsFlow(OptionsFlow):
                             },
                             {
                                 "value": "passive_power",
-                                "label": "Passive (Dynamic Power via HA Shelly 3EM)",
+                                "label": "Passive (Dynamic Power via Grid Meter)",
                             },
                         ],
                         mode=SelectSelectorMode.DROPDOWN,
@@ -451,4 +601,4 @@ class MarstekTibberOptionsFlow(OptionsFlow):
                 ),
             }
         )
-        return self.async_show_form(step_id="init", data_schema=schema)
+        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

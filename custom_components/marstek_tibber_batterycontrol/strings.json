@@ -3,12 +3,16 @@
     "step": {
       "user": {
         "title": "Set up Marstek Tibber Battery Control",
-        "description": "Connect your Tibber account, optionally the local Wi-Fi IP of your Marstek Venus E 3.0 (Open API UDP port 30000), and your Shelly 3EM grid power sensor. The integration starts in safe Simulation Mode (Dry-Run) by default.",
+        "description": "Connect your Tibber account, optionally the local Wi-Fi IP of your Marstek Venus E 3.0 (Open API UDP port 30000), a Shelly 3EM / HA grid power sensor, and/or a local Tibber Pulse Bridge for direct phase power, voltage, current, and energy telemetry. The integration starts in safe Simulation Mode (Dry-Run) by default.",
         "data": {
           "tibber_token": "Tibber API Access Token",
           "marstek_host": "Marstek Venus E 3.0 IP address (leave empty for pure simulation)",
           "marstek_port": "Marstek Open API UDP port",
-          "grid_power_entity": "Shelly 3EM grid power sensor (optional, recommended)"
+          "grid_power_entity": "Shelly 3EM / HA grid power sensor (optional)",
+          "pulse_host": "Tibber Pulse Bridge local IP / hostname (optional, e.g. 192.168.1.50)",
+          "pulse_api_token": "Tibber Pulse Bridge API Token (FW ≥ 2062 / Dec 2026+, optional)",
+          "pulse_password": "Tibber Pulse Bridge admin password (classic Basic Auth, optional)",
+          "pulse_node_id": "Tibber Pulse node ID (usually 1)"
         }
       },
       "select_home": {
@@ -23,7 +27,11 @@
       "invalid_auth": "Invalid Tibber API token. Please check your token at developer.tibber.com.",
       "cannot_connect_tibber": "Failed to connect to the Tibber API.",
       "no_tibber_homes": "No homes were found for this Tibber access token.",
-      "cannot_connect_marstek": "Could not reach Marstek Venus E 3.0 at this IP/UDP port. Make sure Open API is enabled in the Marstek app (or leave IP empty for pure simulation)."
+      "cannot_connect_marstek": "Could not reach Marstek Venus E 3.0 at this IP/UDP port. Make sure Open API is enabled in the Marstek app (or leave IP empty for pure simulation).",
+      "missing_pulse_credentials": "Please provide either a Tibber Pulse Bridge API Token or the Bridge admin password.",
+      "invalid_pulse_auth": "Tibber Pulse Bridge rejected the API Token or admin password (HTTP 401/403).",
+      "cannot_connect_pulse": "Could not reach the Tibber Pulse Bridge at this IP/hostname. Make sure its local web server is enabled.",
+      "pulse_no_data": "Connected to the Tibber Pulse Bridge, but no valid SML/OBIS meter data could be decoded. Check node ID and meter optical alignment."
     },
     "abort": {
       "already_configured": "This Tibber home is already configured."
@@ -32,13 +40,17 @@
   "options": {
     "step": {
       "init": {
-        "title": "Battery, Shelly 3EM & Economics Settings",
-        "description": "While Simulation Mode is active, no write commands are ever sent to the Marstek Venus E 3.0.",
+        "title": "Battery, Tibber Pulse Local, Shelly 3EM & Economics Settings",
+        "description": "While Simulation Mode is active, no write commands are ever sent to the Marstek Venus E 3.0. If a local Tibber Pulse Bridge is configured, its live grid power is used directly (with the HA grid power entity as automatic fallback).",
         "data": {
           "simulation_mode": "Simulation Mode (Dry-Run, read-only)",
           "marstek_host": "Marstek Venus E 3.0 IP address",
           "marstek_port": "Marstek Open API UDP port",
-          "grid_power_entity": "Shelly 3EM grid power sensor (W)",
+          "grid_power_entity": "Shelly 3EM / HA grid power sensor (W, optional fallback)",
+          "pulse_host": "Tibber Pulse Bridge local IP / hostname (leave empty to disable)",
+          "pulse_api_token": "Tibber Pulse Bridge API Token (FW ≥ 2062 / Dec 2026+)",
+          "pulse_password": "Tibber Pulse Bridge admin password (classic Basic Auth)",
+          "pulse_node_id": "Tibber Pulse node ID (usually 1)",
           "capacity_kwh": "Battery storage size (kWh)",
           "daily_consumption_kwh": "Average daily consumption (kWh/day)",
           "max_charge_cycles_per_day": "Max charge cycles per day",
@@ -55,6 +67,12 @@
           "initial_sim_soc_pct": "Initial SoC after simulation reset (%)"
         }
       }
+    },
+    "error": {
+      "missing_pulse_credentials": "Please provide either a Tibber Pulse Bridge API Token or the Bridge admin password.",
+      "invalid_pulse_auth": "Tibber Pulse Bridge rejected the API Token or admin password (HTTP 401/403).",
+      "cannot_connect_pulse": "Could not reach the Tibber Pulse Bridge at this IP/hostname. Make sure its local web server is enabled.",
+      "pulse_no_data": "Connected to the Tibber Pulse Bridge, but no valid SML/OBIS meter data could be decoded. Check node ID and meter optical alignment."
     }
   },
   "entity": {
@@ -90,12 +108,28 @@
       "simulated_total_savings": { "name": "Simulated Total Savings" },
       "simulated_charged_energy": { "name": "Simulated Charged Energy" },
       "simulated_discharged_energy": { "name": "Simulated Discharged Energy" },
-      "simulated_daily_charge_cycles": { "name": "Daily Charge Cycles (Simulated)" }
+      "simulated_daily_charge_cycles": { "name": "Daily Charge Cycles (Simulated)" },
+      "pulse_grid_power": { "name": "Grid Power (Pulse Local)" },
+      "pulse_power_l1": { "name": "Grid Power L1 (Pulse Local)" },
+      "pulse_power_l2": { "name": "Grid Power L2 (Pulse Local)" },
+      "pulse_power_l3": { "name": "Grid Power L3 (Pulse Local)" },
+      "pulse_voltage_l1": { "name": "Grid Voltage L1 (Pulse Local)" },
+      "pulse_voltage_l2": { "name": "Grid Voltage L2 (Pulse Local)" },
+      "pulse_voltage_l3": { "name": "Grid Voltage L3 (Pulse Local)" },
+      "pulse_current_l1": { "name": "Grid Current L1 (Pulse Local)" },
+      "pulse_current_l2": { "name": "Grid Current L2 (Pulse Local)" },
+      "pulse_current_l3": { "name": "Grid Current L3 (Pulse Local)" },
+      "pulse_frequency": { "name": "Grid Frequency (Pulse Local)" },
+      "pulse_import_total": { "name": "Grid Import Total (Pulse Local)" },
+      "pulse_export_total": { "name": "Grid Export Total (Pulse Local)" },
+      "pulse_battery": { "name": "Tibber Pulse Battery" },
+      "pulse_signal_strength": { "name": "Tibber Pulse Signal Strength" }
     },
     "binary_sensor": {
       "charging_active": { "name": "Charging Active" },
       "discharging_active": { "name": "Discharging Active" },
-      "marstek_connected": { "name": "Marstek Connected" }
+      "marstek_connected": { "name": "Marstek Connected" },
+      "pulse_connected": { "name": "Tibber Pulse Connected" }
     },
     "switch": {
       "simulation_mode": { "name": "Simulation Mode (Dry-Run)" },
