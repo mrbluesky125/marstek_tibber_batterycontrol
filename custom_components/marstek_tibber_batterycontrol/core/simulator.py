@@ -145,7 +145,9 @@ class BatterySimulator:
             )
 
         self.tracker.update_charge_cycle_state(
-            is_charging=(action == ControlAction.CHARGE and charged_ac_kwh > 0.0)
+            is_charging=(action == ControlAction.CHARGE and charged_ac_kwh > 0.0),
+            is_discharging=(action == ControlAction.DISCHARGE and discharged_ac_kwh > 0.0),
+            now=now,
         )
 
         self.tracker.record_grid_comparison(

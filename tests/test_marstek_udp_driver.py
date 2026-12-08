@@ -245,3 +245,248 @@ def test_udp_lan_discovery_finds_and_deduplicates_devices() -> None:
             transport.close()
 
     asyncio.run(_run())
+
+
+class _FlakyVenusUdpServer(asyncio.DatagramProtocol):
+    """Configurable UDP loopback server simulating Wi-Fi drops, partial RPC timeouts and mode drift."""
+
+    def __init__(self) -> None:
+        self.transport: asyncio.DatagramTransport | None = None
+        self.received_requests: list[dict[str, Any]] = []
+        self.drop_methods: set[str] = set()
+        self.drop_once_methods: set[str] = set()
+        self.mode: str = "Passive"
+        self.mode_ongrid_power: int | None = -2500
+        self.status_ongrid_power: int = -2500
+        self.bat_soc: int = 55
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        req = json.loads(data.decode("utf-8"))
+        self.received_requests.append(req)
+        method = str(req.get("method", ""))
+
+        if method in self.drop_methods:
+            return
+        if method in self.drop_once_methods:
+            self.drop_once_methods.remove(method)
+            return
+
+        if method == "ES.GetMode":
+            result: dict[str, Any] = {
+                "id": 0,
+                "mode": self.mode,
+                "bat_soc": self.bat_soc,
+                "ct_state": 1,
+            }
+            if self.mode_ongrid_power is not None:
+                result["ongrid_power"] = self.mode_ongrid_power
+            resp = {"id": req["id"], "src": "VenusE3-FLAKY", "result": result}
+        elif method == "ES.GetStatus":
+            resp = {
+                "id": req["id"],
+                "src": "VenusE3-FLAKY",
+                "result": {
+                    "id": 0,
+                    "bat_soc": self.bat_soc,
+                    "bat_cap": 5120,
+                    "pv_power": 0,
+                    "ongrid_power": self.status_ongrid_power,
+                    "offgrid_power": 0,
+                    "total_grid_input_energy": 12000,
+                    "total_grid_output_energy": 9000,
+                },
+            }
+        elif method == "ES.SetMode":
+            cfg = req.get("params", {}).get("config", {})
+            if "mode" in cfg:
+                self.mode = str(cfg["mode"])
+            resp = {
+                "id": req["id"],
+                "src": "VenusE3-FLAKY",
+                "result": {"id": 0, "set_result": True},
+            }
+        else:
+            resp = {"id": req["id"], "error": {"code": -32601, "message": "Method not found"}}
+
+        if self.transport is not None:
+            self.transport.sendto(json.dumps(resp).encode("utf-8"), addr)
+
+
+def test_udp_retry_partial_status_preservation_and_offline_debounce() -> None:
+    """Verify UDP retry, partial ES.GetMode/ES.GetStatus preservation, and 3-poll offline debounce."""
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        server = _FlakyVenusUdpServer()
+        transport, _ = await loop.create_datagram_endpoint(
+            lambda: server, local_addr=("127.0.0.1", 0)
+        )
+        port = transport.get_extra_info("sockname")[1]
+
+        try:
+            driver = MarstekUdpDriver(
+                host="127.0.0.1",
+                port=port,
+                timeout_s=0.08,
+                retries=1,
+                inter_request_delay_s=0.0,
+                min_set_mode_interval_s=0.0,
+                offline_failure_threshold=3,
+            )
+
+            # 1) Single dropped ES.GetMode packet recovers transparently via retry
+            server.drop_once_methods.add("ES.GetMode")
+            s1 = await driver.async_get_status()
+            assert s1.available is True
+            assert s1.operating_mode == "Passive"
+            assert s1.power_w == pytest.approx(2500.0)
+            assert s1.ct_connected is True
+            assert s1.last_error is None
+            get_mode_calls = [r for r in server.received_requests if r["method"] == "ES.GetMode"]
+            assert len(get_mode_calls) == 2
+
+            # 2) Complete ES.GetMode timeout while ES.GetStatus replies preserves operating_mode & ct_connected
+            server.drop_methods = {"ES.GetMode"}
+            s2 = await driver.async_get_status()
+            assert s2.available is True
+            assert s2.operating_mode == "Passive"  # Never flaps to None/unknown!
+            assert s2.ct_connected is True
+            assert s2.power_w == pytest.approx(2500.0)
+            assert s2.last_error is not None
+
+            # 3) Complete ES.GetStatus timeout while ES.GetMode replies with bogus 0 W holds authoritative power
+            server.drop_methods = {"ES.GetStatus"}
+            server.mode_ongrid_power = 0
+            s3 = await driver.async_get_status()
+            assert s3.available is True
+            assert s3.operating_mode == "Passive"
+            assert s3.power_w == pytest.approx(2500.0)
+            assert s3.capacity_wh == pytest.approx(5120.0)
+
+            # Establish live write cache before the full outage
+            cfg_live = ControllerConfig(max_charge_power_w=2500.0, simulation_mode=False)
+            w_before = await driver.async_apply_action(
+                action=ControlAction.CHARGE, config=cfg_live, dry_run=False
+            )
+            assert w_before is not None and w_before.sent is True
+
+            # 4) Full dual-RPC timeouts hold available=True for failures 1 & 2, then go offline on 3rd
+            server.drop_methods = {"ES.GetMode", "ES.GetStatus"}
+            f1 = await driver.async_get_status()
+            assert f1.available is True
+            assert f1.operating_mode == "Passive"
+            assert f1.soc == pytest.approx(55.0)
+
+            f2 = await driver.async_get_status()
+            assert f2.available is True
+            assert f2.operating_mode == "Passive"
+
+            f3 = await driver.async_get_status()
+            assert f3.available is False
+            assert f3.last_error is not None
+
+            # 5) Recovery resets failure counter and immediately re-applies ES.SetMode
+            server.drop_methods.clear()
+            server.mode_ongrid_power = -2500
+            rec = await driver.async_get_status()
+            assert rec.available is True
+            assert rec.operating_mode == "Passive"
+            assert rec.last_error is None
+            w_after = await driver.async_apply_action(
+                action=ControlAction.CHARGE, config=cfg_live, dry_run=False
+            )
+            assert w_after is not None and w_after.sent is True
+        finally:
+            transport.close()
+
+    asyncio.run(_run())
+
+
+def test_passive_keepalive_deduplication_deadband_and_mode_drift_recovery() -> None:
+    """Unchanged Passive writes skip until refresh interval, but power changes & Auto drift send immediately."""
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        server = _FlakyVenusUdpServer()
+        transport, _ = await loop.create_datagram_endpoint(
+            lambda: server, local_addr=("127.0.0.1", 0)
+        )
+        port = transport.get_extra_info("sockname")[1]
+
+        try:
+            driver = MarstekUdpDriver(
+                host="127.0.0.1",
+                port=port,
+                timeout_s=0.2,
+                retries=0,
+                inter_request_delay_s=0.0,
+                min_set_mode_interval_s=0.0,
+                passive_cd_time_s=360,
+                passive_refresh_interval_s=120.0,
+            )
+
+            cfg_charge = ControllerConfig(
+                max_charge_power_w=2500.0,
+                max_discharge_power_w=800.0,
+                discharge_mode=DischargeMode.PASSIVE_POWER,
+                simulation_mode=False,
+            )
+
+            # First Passive charge write is transmitted with cd_time=360
+            c1 = await driver.async_apply_action(
+                action=ControlAction.CHARGE, config=cfg_charge, dry_run=False
+            )
+            assert c1 is not None and c1.sent is True
+            assert c1.cd_time_s == 360
+            assert c1.power_w == -2500
+
+            # Immediate identical Passive write is deduplicated (within 120s refresh interval)
+            c2 = await driver.async_apply_action(
+                action=ControlAction.CHARGE, config=cfg_charge, dry_run=False
+            )
+            assert c2 is not None and c2.sent is False
+
+            # Small power tweak within 25 W deadband is also deduplicated
+            cfg_tweak = ControllerConfig(
+                max_charge_power_w=2490.0,
+                simulation_mode=False,
+            )
+            c3 = await driver.async_apply_action(
+                action=ControlAction.CHARGE, config=cfg_tweak, dry_run=False
+            )
+            assert c3 is not None and c3.sent is False
+
+            # Significant power change (>= 25 W) is transmitted immediately
+            c4 = await driver.async_apply_action(
+                action=ControlAction.HOLD, config=cfg_charge, dry_run=False
+            )
+            assert c4 is not None and c4.sent is True
+            assert c4.power_w == 0
+
+            # Simulated keep-alive expiry triggers refresh even with unchanged power
+            driver._last_set_mode_monotonic -= 125.0
+            c5 = await driver.async_apply_action(
+                action=ControlAction.HOLD, config=cfg_charge, dry_run=False
+            )
+            assert c5 is not None and c5.sent is True
+
+            # Observed mode drift on battery (e.g. fallback to Auto) immediately re-applies Passive
+            server.mode = "Auto"
+            status_drift = await driver.async_get_status()
+            assert status_drift.operating_mode == "Auto"
+            c6 = await driver.async_apply_action(
+                action=ControlAction.HOLD, config=cfg_charge, dry_run=False
+            )
+            assert c6 is not None and c6.sent is True
+            assert server.mode == "Passive"
+
+            set_reqs = [r for r in server.received_requests if r["method"] == "ES.SetMode"]
+            assert len(set_reqs) == 4
+        finally:
+            transport.close()
+
+    asyncio.run(_run())
+

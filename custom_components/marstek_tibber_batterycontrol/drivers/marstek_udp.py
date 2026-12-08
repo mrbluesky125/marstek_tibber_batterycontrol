@@ -13,8 +13,12 @@ from typing import Any
 from ..const import (
     DEFAULT_MARSTEK_PORT,
     MARSTEK_DISCOVERY_TIMEOUT_SECONDS,
+    MARSTEK_INTER_REQUEST_DELAY_SECONDS,
     MARSTEK_MIN_SET_MODE_INTERVAL_SECONDS,
+    MARSTEK_OFFLINE_FAILURE_THRESHOLD,
     MARSTEK_PASSIVE_CD_TIME_SECONDS,
+    MARSTEK_PASSIVE_REFRESH_INTERVAL_SECONDS,
+    MARSTEK_UDP_RETRIES,
     MARSTEK_UDP_TIMEOUT_SECONDS,
 )
 from ..core.models import (
@@ -174,19 +178,28 @@ async def async_discover_marstek_devices(
     return sorted(protocol.devices_by_host.values(), key=lambda d: d.host)
 
 
+_STALE_STATUS_GRACE_SECONDS = 300.0
+_PASSIVE_POWER_CHANGE_DEADBAND_W = 25
+
+
 class MarstekUdpDriver:
     """Async local UDP JSON-RPC client for the Marstek Venus E 3.0 Open API.
 
     Design safeguards based on Venus E 3.0 firmware behavior:
-    - Strictly sequential requests via ``asyncio.Lock`` to avoid Wi-Fi buffer lockups.
+    - Strictly sequential & globally paced requests via ``asyncio.Lock`` (default 0.8 s
+      minimum spacing across all RPCs including ``ES.SetMode``) to prevent Wi-Fi
+      socket buffer lockups on the ESP32.
+    - One automatic retry on transient UDP packet loss before reporting an error.
     - Uses monotonically increasing integer JSON-RPC IDs (some Venus E 3.0 firmwares
       reject string IDs).
-    - Reads ``ES.GetMode`` first (most reliable across firmwares) and supplements with
-      ``ES.GetStatus``; derives ``power_w`` from ``-ongrid_power`` when ``bat_power``
-      is omitted (FW >= 154).
+    - Reads ``ES.GetMode`` first and supplements with ``ES.GetStatus``; preserves
+      recent ``operating_mode`` / ``ct_connected`` on partial timeouts and requires
+      consecutive full poll failures before marking the battery offline.
     - Enforces ``dry_run=True`` strictly: never transmits ``ES.SetMode`` during
       simulation, while returning the exact payload that would be sent in live mode.
-    - Rate-limits live ``ES.SetMode`` writes to protect the Wi-Fi stack.
+    - Deduplicates unchanged ``Auto`` and ``Passive`` writes (refreshing ``Passive``
+      only every 120 s well inside the 360 s ``cd_time`` watchdog, or immediately on
+      mode/power change or observed battery mode drift).
     """
 
     def __init__(
@@ -195,22 +208,36 @@ class MarstekUdpDriver:
         host: str | None,
         port: int = DEFAULT_MARSTEK_PORT,
         timeout_s: float = MARSTEK_UDP_TIMEOUT_SECONDS,
-        inter_request_delay_s: float = 0.35,
+        retries: int = MARSTEK_UDP_RETRIES,
+        inter_request_delay_s: float = MARSTEK_INTER_REQUEST_DELAY_SECONDS,
         min_set_mode_interval_s: float = MARSTEK_MIN_SET_MODE_INTERVAL_SECONDS,
         passive_cd_time_s: int = MARSTEK_PASSIVE_CD_TIME_SECONDS,
+        passive_refresh_interval_s: float = MARSTEK_PASSIVE_REFRESH_INTERVAL_SECONDS,
+        offline_failure_threshold: int = MARSTEK_OFFLINE_FAILURE_THRESHOLD,
     ) -> None:
         """Initialize the Marstek Venus E 3.0 UDP driver."""
         self._host = host.strip() if isinstance(host, str) else ""
         self._port = int(port)
         self._timeout_s = float(timeout_s)
+        self._retries = max(0, int(retries))
         self._inter_request_delay_s = max(0.0, float(inter_request_delay_s))
         self._min_set_mode_interval_s = max(0.0, float(min_set_mode_interval_s))
         self._passive_cd_time_s = max(30, int(passive_cd_time_s))
+        self._passive_refresh_interval_s = max(
+            0.0, min(float(passive_refresh_interval_s), self._passive_cd_time_s * 0.5)
+        )
+        self._offline_failure_threshold = max(1, int(offline_failure_threshold))
 
         self._lock = asyncio.Lock()
         self._next_id = 1
+        self._last_rpc_monotonic: float = 0.0
         self._last_set_mode_monotonic: float = 0.0
         self._last_live_mode: str | None = None
+        self._last_live_power_w: int | None = None
+        self._last_observed_mode: str | None = None
+        self._last_good_status: BatteryStatus | None = None
+        self._last_good_monotonic: float = 0.0
+        self._consecutive_failures: int = 0
 
     @property
     def host(self) -> str:
@@ -228,8 +255,9 @@ class MarstekUdpDriver:
         return bool(self._host)
 
     def reset_live_state(self) -> None:
-        """Reset cached live mode/rate-limit state when toggling simulation mode."""
+        """Reset cached live mode/rate-limit state when toggling simulation or override."""
         self._last_live_mode = None
+        self._last_live_power_w = None
         self._last_set_mode_monotonic = 0.0
 
     def _allocate_id(self) -> int:
@@ -239,39 +267,55 @@ class MarstekUdpDriver:
         return msg_id
 
     async def _send_rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Send a single UDP JSON-RPC request and return the parsed response dict."""
+        """Send a paced UDP JSON-RPC request (with retry on packet loss) and parse result."""
         if not self.is_configured:
             raise BatteryDriverError("Marstek host is not configured")
 
-        payload = {
-            "id": self._allocate_id(),
-            "method": method,
-            "params": params,
-        }
-        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-
+        last_err: BatteryDriverError | None = None
         async with self._lock:
             loop = asyncio.get_running_loop()
-            protocol = _SingleReplyUdpProtocol(loop)
-            transport: asyncio.DatagramTransport | None = None
-            try:
-                transport, _ = await loop.create_datagram_endpoint(
-                    lambda: protocol,
-                    remote_addr=(self._host, self._port),
-                )
-                transport.sendto(encoded)
-                raw = await asyncio.wait_for(protocol.future, timeout=self._timeout_s)
-            except TimeoutError as err:
-                raise BatteryDriverError(
-                    f"UDP timeout waiting for {method} from {self._host}:{self._port}"
-                ) from err
-            except OSError as err:
-                raise BatteryDriverError(
-                    f"UDP network error for {method} ({self._host}:{self._port}): {err}"
-                ) from err
-            finally:
-                if transport is not None:
-                    transport.close()
+            for _attempt in range(self._retries + 1):
+                if self._inter_request_delay_s > 0 and self._last_rpc_monotonic > 0:
+                    elapsed = time.monotonic() - self._last_rpc_monotonic
+                    if elapsed < self._inter_request_delay_s:
+                        await asyncio.sleep(self._inter_request_delay_s - elapsed)
+
+                payload = {
+                    "id": self._allocate_id(),
+                    "method": method,
+                    "params": params,
+                }
+                encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+                protocol = _SingleReplyUdpProtocol(loop)
+                transport: asyncio.DatagramTransport | None = None
+                try:
+                    transport, _ = await loop.create_datagram_endpoint(
+                        lambda p=protocol: p,
+                        remote_addr=(self._host, self._port),
+                    )
+                    transport.sendto(encoded)
+                    raw = await asyncio.wait_for(protocol.future, timeout=self._timeout_s)
+                except TimeoutError as err:
+                    last_err = BatteryDriverError(
+                        f"UDP timeout waiting for {method} from {self._host}:{self._port}"
+                    )
+                    last_err.__cause__ = err
+                except OSError as err:
+                    last_err = BatteryDriverError(
+                        f"UDP network error for {method} ({self._host}:{self._port}): {err}"
+                    )
+                    last_err.__cause__ = err
+                else:
+                    last_err = None
+                    break
+                finally:
+                    self._last_rpc_monotonic = time.monotonic()
+                    if transport is not None:
+                        transport.close()
+
+        if last_err is not None:
+            raise last_err
 
         try:
             response = json.loads(raw.decode("utf-8"))
@@ -317,21 +361,94 @@ class MarstekUdpDriver:
         except BatteryDriverError as err:
             errors.append(str(err))
 
-        if self._inter_request_delay_s > 0:
-            await asyncio.sleep(self._inter_request_delay_s)
-
         try:
             status_data = await self._send_rpc("ES.GetStatus", {"id": 0})
         except BatteryDriverError as err:
             errors.append(str(err))
 
+        now_mono = time.monotonic()
+        prev = self._last_good_status
+        has_recent_good = (
+            prev is not None
+            and (now_mono - self._last_good_monotonic) <= _STALE_STATUS_GRACE_SECONDS
+        )
+
         if not mode_data and not status_data:
+            self._consecutive_failures += 1
+            err_msg = "; ".join(errors) if errors else "No response from Marstek battery"
+            if has_recent_good and self._consecutive_failures < self._offline_failure_threshold:
+                assert prev is not None
+                _LOGGER.debug(
+                    "Transient Marstek UDP timeout (%d/%d), holding last known status: %s",
+                    self._consecutive_failures,
+                    self._offline_failure_threshold,
+                    err_msg,
+                )
+                return BatteryStatus(
+                    soc=prev.soc,
+                    capacity_wh=prev.capacity_wh,
+                    power_w=prev.power_w,
+                    ongrid_power_w=prev.ongrid_power_w,
+                    pv_power_w=prev.pv_power_w,
+                    operating_mode=prev.operating_mode,
+                    ct_connected=prev.ct_connected,
+                    grid_import_wh=prev.grid_import_wh,
+                    grid_export_wh=prev.grid_export_wh,
+                    available=True,
+                    last_error=err_msg,
+                    raw=dict(prev.raw),
+                )
+            # Confirmed offline: invalidate cached live write state so we re-apply on reconnect
+            self._last_live_mode = None
+            self._last_live_power_w = None
             return BatteryStatus(
                 available=False,
-                last_error="; ".join(errors) if errors else "No response from Marstek battery",
+                last_error=err_msg,
             )
 
-        return self._parse_status(mode_data=mode_data, status_data=status_data)
+        self._consecutive_failures = 0
+        parsed = self._parse_status(mode_data=mode_data, status_data=status_data)
+
+        # Preserve recent fields from the last full read when only one of the two RPCs timed out
+        if has_recent_good:
+            assert prev is not None
+            if not mode_data:
+                if parsed.operating_mode is None:
+                    parsed.operating_mode = prev.operating_mode
+                if parsed.ct_connected is None:
+                    parsed.ct_connected = prev.ct_connected
+            if not status_data:
+                if parsed.soc is None:
+                    parsed.soc = prev.soc
+                if parsed.capacity_wh is None:
+                    parsed.capacity_wh = prev.capacity_wh
+                # ES.GetMode omits bat_power and may report 0 W for ongrid_power on some
+                # Venus E firmwares; hold the last authoritative ES.GetStatus power until
+                # ES.GetStatus responds again.
+                if parsed.power_w is None or (
+                    parsed.power_w == 0.0
+                    and prev.power_w is not None
+                    and abs(prev.power_w) > 15.0
+                ):
+                    parsed.power_w = prev.power_w
+                    parsed.ongrid_power_w = prev.ongrid_power_w
+                elif parsed.ongrid_power_w is None:
+                    parsed.ongrid_power_w = prev.ongrid_power_w
+                if parsed.pv_power_w is None:
+                    parsed.pv_power_w = prev.pv_power_w
+                if parsed.grid_import_wh is None:
+                    parsed.grid_import_wh = prev.grid_import_wh
+                if parsed.grid_export_wh is None:
+                    parsed.grid_export_wh = prev.grid_export_wh
+
+        if parsed.operating_mode is not None:
+            self._last_observed_mode = parsed.operating_mode
+
+        self._last_good_status = parsed
+        self._last_good_monotonic = now_mono
+        if errors:
+            parsed.last_error = "; ".join(errors)
+        return parsed
 
     @staticmethod
     def _parse_status(
@@ -536,8 +653,45 @@ class MarstekUdpDriver:
                 sent=False,
             )
 
-        # Protect the Wi-Fi UDP stack from excessive write bursts
         now_mono = time.monotonic()
+        mode_matches_observed = (
+            self._last_observed_mode is None or self._last_observed_mode == cmd.mode
+        )
+
+        # Auto mode should only be sent once on transition (or if battery drifted out of Auto)
+        if cmd.mode == "Auto" and self._last_live_mode == "Auto" and mode_matches_observed:
+            return BatteryCommand(
+                action=cmd.action,
+                mode=cmd.mode,
+                power_w=cmd.power_w,
+                cd_time_s=cmd.cd_time_s,
+                payload=cmd.payload,
+                dry_run=False,
+                sent=False,
+            )
+
+        # Passive mode: avoid spamming unchanged ES.SetMode every poll; only refresh as
+        # keep-alive well before cd_time expires, or immediately on power/mode drift.
+        if (
+            cmd.mode == "Passive"
+            and self._last_live_mode == "Passive"
+            and mode_matches_observed
+            and self._last_live_power_w is not None
+            and abs(cmd.power_w - self._last_live_power_w) < _PASSIVE_POWER_CHANGE_DEADBAND_W
+            and self._last_set_mode_monotonic > 0
+            and (now_mono - self._last_set_mode_monotonic) < self._passive_refresh_interval_s
+        ):
+            return BatteryCommand(
+                action=cmd.action,
+                mode=cmd.mode,
+                power_w=cmd.power_w,
+                cd_time_s=cmd.cd_time_s,
+                payload=cmd.payload,
+                dry_run=False,
+                sent=False,
+            )
+
+        # Protect the Wi-Fi UDP stack from excessive write bursts
         if (
             self._last_set_mode_monotonic > 0
             and (now_mono - self._last_set_mode_monotonic) < self._min_set_mode_interval_s
@@ -555,21 +709,11 @@ class MarstekUdpDriver:
                 sent=False,
             )
 
-        # Auto mode should only be sent once on transition (not continuously spammed)
-        if cmd.mode == "Auto" and self._last_live_mode == "Auto":
-            return BatteryCommand(
-                action=cmd.action,
-                mode=cmd.mode,
-                power_w=cmd.power_w,
-                cd_time_s=cmd.cd_time_s,
-                payload=cmd.payload,
-                dry_run=False,
-                sent=False,
-            )
-
         result = await self._send_rpc("ES.SetMode", cmd.payload["params"])
         self._last_set_mode_monotonic = time.monotonic()
         self._last_live_mode = cmd.mode
+        self._last_live_power_w = cmd.power_w
+        self._last_observed_mode = cmd.mode
         sent_ok = bool(result.get("set_result", True))
         return BatteryCommand(
             action=cmd.action,

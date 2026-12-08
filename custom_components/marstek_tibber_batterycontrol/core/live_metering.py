@@ -10,6 +10,10 @@ from .savings import SavingsTracker
 
 # Ignore tiny inverter standby noise below 15 W when accounting charge/discharge
 _POWER_DEADBAND_W = 15.0
+# Minimum sustained charge power to count as a real grid charge cycle (ignores BMS balancing trickle)
+_CHARGE_CYCLE_MIN_POWER_W = 100.0
+# Minimum discharge energy in one step (30 Wh) to immediately close an active charge cycle
+_CYCLE_END_DISCHARGE_KWH = 0.03
 # Cap integration interval after HA restarts or long disconnects to prevent phantom spikes
 _MAX_LIVE_STEP_HOURS = 0.25
 
@@ -123,16 +127,28 @@ class LiveMeteringTracker:
                 min_soc_pct=cfg.min_soc_pct,
                 round_trip_efficiency=cfg.round_trip_efficiency,
             )
-            self.tracker.update_charge_cycle_state(is_charging=True)
+            self.tracker.update_charge_cycle_state(
+                is_charging=(measured_power_w >= _CHARGE_CYCLE_MIN_POWER_W),
+                is_discharging=False,
+                now=now,
+            )
         elif measured_power_w < -_POWER_DEADBAND_W:
             discharged_ac_kwh = (abs(measured_power_w) / 1000.0) * dt_hours
             savings_delta_eur = self.tracker.record_discharge(
                 ac_discharged_kwh=discharged_ac_kwh,
                 price_eur_kwh=price_eur_kwh,
             )
-            self.tracker.update_charge_cycle_state(is_charging=False)
+            self.tracker.update_charge_cycle_state(
+                is_charging=False,
+                is_discharging=(discharged_ac_kwh >= _CYCLE_END_DISCHARGE_KWH),
+                now=now,
+            )
         else:
-            self.tracker.update_charge_cycle_state(is_charging=False)
+            self.tracker.update_charge_cycle_state(
+                is_charging=False,
+                is_discharging=False,
+                now=now,
+            )
 
         # Reconstruct real house consumption from Shelly 3EM net grid power + battery flow:
         # grid_import = house_load + battery_charge - battery_discharge

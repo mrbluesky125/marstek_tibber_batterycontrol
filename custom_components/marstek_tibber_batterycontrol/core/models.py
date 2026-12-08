@@ -473,6 +473,7 @@ class SavingsState:
     total_cost_with_battery_eur: float = 0.0
     daily_charge_cycles: int = 0
     in_charge_cycle: bool = False
+    last_charge_at: datetime | None = None
     last_updated: datetime | None = None
     last_reset_date: str | None = None
     last_reset_month: str | None = None
@@ -584,6 +585,7 @@ class SavingsState:
             "total_cost_with_battery_eur": self.total_cost_with_battery_eur,
             "daily_charge_cycles": self.daily_charge_cycles,
             "in_charge_cycle": self.in_charge_cycle,
+            "last_charge_at": self.last_charge_at.isoformat() if self.last_charge_at else None,
             "last_updated": self.last_updated.isoformat() if self.last_updated else None,
             "last_reset_date": self.last_reset_date,
             "last_reset_month": self.last_reset_month,
@@ -601,6 +603,12 @@ class SavingsState:
         last_updated = (
             datetime.fromisoformat(last_updated_raw)
             if isinstance(last_updated_raw, str)
+            else None
+        )
+        last_charge_raw = data.get("last_charge_at")
+        last_charge_at = (
+            datetime.fromisoformat(last_charge_raw)
+            if isinstance(last_charge_raw, str)
             else None
         )
         first_recorded_raw = data.get("first_recorded_at")
@@ -636,6 +644,7 @@ class SavingsState:
             ),
             daily_charge_cycles=int(data.get("daily_charge_cycles", 0)),
             in_charge_cycle=bool(data.get("in_charge_cycle", False)),
+            last_charge_at=last_charge_at,
             last_updated=last_updated,
             last_reset_date=data.get("last_reset_date"),
             last_reset_month=data.get("last_reset_month"),

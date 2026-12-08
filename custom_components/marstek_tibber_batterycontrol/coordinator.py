@@ -880,12 +880,13 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             or shelly_emulator_status.last_error
         )
         try:
-            last_command = await self.battery_driver.async_apply_action(
-                action=plan.current_action,
-                config=cfg,
-                grid_power_w=grid_power_w,
-                dry_run=cfg.simulation_mode,
-            )
+            if cfg.simulation_mode or battery_status.available:
+                last_command = await self.battery_driver.async_apply_action(
+                    action=plan.current_action,
+                    config=cfg,
+                    grid_power_w=grid_power_w,
+                    dry_run=cfg.simulation_mode,
+                )
         except BatteryDriverError as err:
             last_error = str(err)
             _LOGGER.warning("Marstek command execution failed: %s", err)

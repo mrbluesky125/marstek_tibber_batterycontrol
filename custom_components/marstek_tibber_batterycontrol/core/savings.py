@@ -50,6 +50,7 @@ class SavingsTracker:
             self.state.daily_cost_with_battery_eur = 0.0
             self.state.daily_charge_cycles = 0
             self.state.in_charge_cycle = False
+            self.state.last_charge_at = None
             self.state.last_reset_date = day_key
 
         if self.state.last_reset_month is None:
@@ -64,13 +65,37 @@ class SavingsTracker:
             self.state.yearly_savings_eur = 0.0
             self.state.last_reset_year = year_key
 
-    def update_charge_cycle_state(self, *, is_charging: bool) -> None:
-        """Track discrete daily charge cycle starts (non-charging -> charging transition)."""
+    def update_charge_cycle_state(
+        self,
+        *,
+        is_charging: bool,
+        is_discharging: bool = False,
+        now: datetime | None = None,
+        idle_gap_seconds: float = 900.0,
+    ) -> None:
+        """Track discrete daily charge cycle starts with glitch-resistant hysteresis.
+
+        A running charge cycle ends immediately when meaningful discharging begins,
+        or once continuous non-charging lasts at least ``idle_gap_seconds`` (default
+        15 min). Short UDP/Wi-Fi dropouts or brief 0 W pauses never split a single
+        charge session into multiple fake daily cycles.
+        """
         if is_charging:
             if not self.state.in_charge_cycle:
                 self.state.daily_charge_cycles += 1
                 self.state.in_charge_cycle = True
-        else:
+            if now is not None:
+                self.state.last_charge_at = now
+            return
+
+        if not self.state.in_charge_cycle:
+            return
+
+        if is_discharging or now is None or self.state.last_charge_at is None:
+            self.state.in_charge_cycle = False
+            return
+
+        if (now - self.state.last_charge_at).total_seconds() >= idle_gap_seconds:
             self.state.in_charge_cycle = False
 
     def initialize_stored_price_if_needed(

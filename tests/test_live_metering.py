@@ -193,3 +193,99 @@ def test_live_metering_counts_discrete_daily_charge_cycles_and_resets_at_midnigh
     )
     assert live.state.daily_charge_cycles == 0
     assert live.state.in_charge_cycle is False
+
+
+def test_live_metering_hysteresis_resists_dropouts_fallback_blips_and_trickle() -> None:
+    """Short 0 W glitches, brief Auto fallback blips and balancing trickle must not burn extra daily cycles."""
+    cfg = ControllerConfig()
+    t0 = datetime(2026, 12, 8, 1, 15, tzinfo=UTC)
+    live = LiveMeteringTracker(
+        SavingsTracker(SavingsState(soc_pct=15.0, last_updated=t0, initialized_from_price=True))
+    )
+
+    # 1) Start charging at +2500 W -> cycle 1 active
+    live.step(
+        now=t0 + timedelta(minutes=2),
+        battery_status=BatteryStatus(available=True, soc=17.0, power_w=2500.0),
+        price_eur_kwh=0.14,
+        grid_power_w=2800.0,
+        config=cfg,
+    )
+    assert live.state.daily_charge_cycles == 1
+    assert live.state.in_charge_cycle is True
+
+    # 2) Simulate a 2-minute 0 W readout glitch (e.g. ES.GetStatus hiccup) -> still inside cycle 1
+    live.step(
+        now=t0 + timedelta(minutes=4),
+        battery_status=BatteryStatus(available=True, soc=17.0, power_w=0.0),
+        price_eur_kwh=0.14,
+        grid_power_w=300.0,
+        config=cfg,
+    )
+    assert live.state.daily_charge_cycles == 1
+    assert live.state.in_charge_cycle is True
+
+    # 3) Simulate a brief 30-second Auto-mode fallback blip (-300 W = 2.5 Wh < 30 Wh threshold)
+    live.step(
+        now=t0 + timedelta(minutes=4, seconds=30),
+        battery_status=BatteryStatus(available=True, soc=17.0, power_w=-300.0),
+        price_eur_kwh=0.14,
+        grid_power_w=0.0,
+        config=cfg,
+    )
+    assert live.state.daily_charge_cycles == 1
+    assert live.state.in_charge_cycle is True
+
+    # 4) Resume charging at +2500 W -> MUST NOT burn cycle 2!
+    live.step(
+        now=t0 + timedelta(minutes=6),
+        battery_status=BatteryStatus(available=True, soc=19.0, power_w=2500.0),
+        price_eur_kwh=0.14,
+        grid_power_w=2800.0,
+        config=cfg,
+    )
+    assert live.state.daily_charge_cycles == 1
+    assert live.state.in_charge_cycle is True
+
+    # Verify SavingsState roundtrip preserves last_charge_at and stays backward-compatible
+    serialized = live.state.to_dict()
+    assert serialized["last_charge_at"] is not None
+    restored = SavingsState.from_dict(serialized)
+    assert restored.last_charge_at == live.state.last_charge_at
+    legacy_payload = dict(serialized)
+    legacy_payload.pop("last_charge_at")
+    assert SavingsState.from_dict(legacy_payload).last_charge_at is None
+
+    # 5) Genuine 16-minute idle pause closes cycle 1 cleanly
+    live.step(
+        now=t0 + timedelta(minutes=22),
+        battery_status=BatteryStatus(available=True, soc=19.0, power_w=0.0),
+        price_eur_kwh=0.20,
+        grid_power_w=300.0,
+        config=cfg,
+    )
+    assert live.state.daily_charge_cycles == 1
+    assert live.state.in_charge_cycle is False
+
+    # 6) Tiny 40 W BMS balancing trickle (<100 W threshold) must NOT start cycle 2
+    live.step(
+        now=t0 + timedelta(minutes=25),
+        battery_status=BatteryStatus(available=True, soc=19.0, power_w=40.0),
+        price_eur_kwh=0.20,
+        grid_power_w=340.0,
+        config=cfg,
+    )
+    assert live.state.daily_charge_cycles == 1
+    assert live.state.in_charge_cycle is False
+
+    # 7) Genuine second charge window later starts cycle 2
+    live.step(
+        now=t0 + timedelta(minutes=30),
+        battery_status=BatteryStatus(available=True, soc=24.0, power_w=2400.0),
+        price_eur_kwh=0.13,
+        grid_power_w=2700.0,
+        config=cfg,
+    )
+    assert live.state.daily_charge_cycles == 2
+    assert live.state.in_charge_cycle is True
+
