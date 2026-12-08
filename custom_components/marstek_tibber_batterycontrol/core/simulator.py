@@ -42,6 +42,7 @@ class BatterySimulator:
         price_eur_kwh: float | None,
         grid_power_w: float | None,
         config: ControllerConfig,
+        charge_power_w: float | None = None,
     ) -> SimulationStepResult:
         """Advance the simulated battery from last_updated to now.
 
@@ -53,6 +54,7 @@ class BatterySimulator:
                 (positive = importing from grid, negative = exporting/surplus).
                 If None, falls back to ``config.assumed_discharge_load_w``.
             config: Active controller configuration.
+            charge_power_w: Optional paced AC charge power limit in Watts.
         """
         cfg = config.sanitized()
         self.tracker.ensure_daily_reset(now)
@@ -114,7 +116,12 @@ class BatterySimulator:
 
         if action == ControlAction.CHARGE and bat_kwh < max_bat_kwh:
             headroom_bat_kwh = max_bat_kwh - bat_kwh
-            max_ac_in_kwh = (cfg.max_charge_power_w / 1000.0) * dt_hours
+            eff_charge_w = (
+                min(cfg.max_charge_power_w, max(100.0, float(charge_power_w)))
+                if charge_power_w is not None
+                else cfg.max_charge_power_w
+            )
+            max_ac_in_kwh = (eff_charge_w / 1000.0) * dt_hours
             charged_ac_kwh = min(max_ac_in_kwh, headroom_bat_kwh / eta_chg)
             added_bat_kwh = charged_ac_kwh * eta_chg
             bat_kwh = min(max_bat_kwh, bat_kwh + added_bat_kwh)

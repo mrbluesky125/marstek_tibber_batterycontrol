@@ -71,6 +71,9 @@
           "min_profit_margin_eur_kwh": "Minimum profit margin (EUR/kWh)",
           "assumed_discharge_load_w": "Assumed house load for planning / fallback (W)",
           "discharge_mode": "Discharge mode (for future live control)",
+          "dynamic_charge_pacing": "Dynamic charge pacing (spread charging gently across flat low-price windows)",
+          "calibration_interval_days": "Periodic LFP 100% cell-balancing interval (days, 0 = disabled)",
+          "tibber_fallback_mode": "Tibber price outage fallback mode (when prices expire > 24h)",
           "poll_interval_seconds": "Polling interval (seconds, min 15s)",
           "initial_sim_soc_pct": "Initial SoC after simulation reset (%)"
         }
@@ -183,6 +186,24 @@
       "refresh_prices": { "name": "Refresh Prices & Plan" },
       "reset_live_stats": { "name": "Reset Live Statistics" },
       "reset_simulation": { "name": "Reset Simulation" }
+    }
+  },
+  "issues": {
+    "marstek_offline": {
+      "title": "Marstek battery unreachable ({host})",
+      "description": "The Marstek Venus E 3.0 at {host} has not responded over UDP for {minutes} minutes while live control is enabled. Check Wi-Fi connectivity and ensure Open API Port 30000 is enabled in the Marstek app."
+    },
+    "tibber_auth_failed": {
+      "title": "Tibber API authentication failed",
+      "description": "The Tibber GraphQL API rejected your access token ({error}). The controller has entered its configured safe fallback mode until a valid Tibber token is restored."
+    },
+    "tibber_prices_expired": {
+      "title": "Tibber electricity prices unavailable — fallback active",
+      "description": "No valid current or future Tibber price slots are available. The controller is running in safe fallback mode ({fallback_mode}) and will resume normal optimization automatically once Tibber prices return."
+    },
+    "shelly_emulator_bind_failed": {
+      "title": "Shelly Pro 3EM UDP emulator could not bind port(s)",
+      "description": "Failed to bind UDP port(s) {ports} for the built-in Shelly Pro 3EM emulator ({error}). Check whether another service or add-on is already listening on those UDP ports."
     }
   }
 }

@@ -32,6 +32,7 @@ class BatteryDriver(Protocol):
         action: ControlAction,
         config: ControllerConfig,
         grid_power_w: float | None = None,
+        charge_power_w: float | None = None,
     ) -> BatteryCommand | None:
         """Construct the low-level command corresponding to a high-level ControlAction."""
 
@@ -41,6 +42,7 @@ class BatteryDriver(Protocol):
         action: ControlAction,
         config: ControllerConfig,
         grid_power_w: float | None = None,
+        charge_power_w: float | None = None,
         dry_run: bool = True,
     ) -> BatteryCommand | None:
         """Apply (or dry-run log) a high-level battery control action.

@@ -178,6 +178,14 @@ class SpreadSlotStrategy:
             context=context,
         )
 
+        if cfg.dynamic_charge_pacing and plan_slots:
+            plan_slots = self._apply_dynamic_charge_pacing(
+                plan_slots=plan_slots,
+                now=now,
+                current_soc_pct=current_soc_pct,
+                config=cfg,
+            )
+
         first = plan_slots[0]
         next_charge = next(
             (s.starts_at for s in plan_slots if s.action == ControlAction.CHARGE), None
@@ -208,6 +216,14 @@ class SpreadSlotStrategy:
             0, future_charge_windows_today - continuation_overlap
         )
 
+        recommended_charge_w: float | None = None
+        if first.action == ControlAction.CHARGE:
+            recommended_charge_w = (
+                round(first.target_power_w, 1)
+                if cfg.dynamic_charge_pacing and first.target_power_w > 0.0
+                else round(cfg.max_charge_power_w, 1)
+            )
+
         return OptimizationPlan(
             generated_at=now,
             current_action=first.action,
@@ -221,9 +237,130 @@ class SpreadSlotStrategy:
             next_discharge_start=next_discharge,
             expected_profit_eur=round(expected_profit, 4),
             planned_charge_cycles_today=total_cycles_today,
+            recommended_charge_power_w=recommended_charge_w,
             slots=plan_slots,
             windows=windows,
         )
+
+    @staticmethod
+    def _apply_dynamic_charge_pacing(
+        *,
+        plan_slots: list[PlanSlot],
+        now: datetime,
+        current_soc_pct: float,
+        config: ControllerConfig,
+    ) -> list[PlanSlot]:
+        """Distribute each CHARGE block smoothly across flat-price valleys for gentler LFP charging.
+
+        Expands a contiguous CHARGE block into immediately following same-day HOLD slots
+        within 0.5 ct/kWh of the block's max charge price, then computes a steady AC charge
+        power rounded to 50 W steps above an inverter-efficiency floor (600 W).
+        """
+        flat_tol = 0.005  # 0.5 ct/kWh
+        min_eff_w = min(config.max_charge_power_w, 600.0)
+        step_w = 50.0
+        eta_chg, _ = split_efficiency(config.round_trip_efficiency)
+
+        result = list(plan_slots)
+        n = len(result)
+        idx = 0
+
+        while idx < n:
+            if result[idx].action != ControlAction.CHARGE:
+                idx += 1
+                continue
+
+            start = idx
+            end = idx
+            while (
+                end + 1 < n
+                and result[end + 1].action == ControlAction.CHARGE
+                and result[end + 1].starts_at == result[end].ends_at
+            ):
+                end += 1
+
+            start_soc = current_soc_pct if start == 0 else result[start - 1].projected_soc_pct
+            target_soc = result[end].projected_soc_pct
+            needed_bat_kwh = max(0.0, (target_soc - start_soc) / 100.0 * config.capacity_kwh)
+
+            if needed_bat_kwh <= 1e-4:
+                idx = end + 1
+                continue
+
+            max_block_price = max(result[k].price_eur_kwh for k in range(start, end + 1))
+            expanded_end = end
+            while expanded_end + 1 < n:
+                nxt = result[expanded_end + 1]
+                if (
+                    nxt.action == ControlAction.HOLD
+                    and nxt.starts_at == result[expanded_end].ends_at
+                    and nxt.starts_at.date() == result[end].starts_at.date()
+                    and nxt.price_eur_kwh <= max_block_price + flat_tol
+                ):
+                    expanded_end += 1
+                else:
+                    break
+
+            durations_h: list[float] = []
+            for k in range(start, expanded_end + 1):
+                slot_k = result[k]
+                if k == 0 and slot_k.starts_at <= now < slot_k.ends_at:
+                    dt_h = max(0.02, (slot_k.ends_at - now).total_seconds() / 3600.0)
+                else:
+                    dt_h = max(0.02, (slot_k.ends_at - slot_k.starts_at).total_seconds() / 3600.0)
+                durations_h.append(dt_h)
+
+            total_window_h = sum(durations_h)
+            if total_window_h <= 0.0:
+                idx = expanded_end + 1
+                continue
+
+            total_ac_kwh = needed_bat_kwh / eta_chg
+            raw_w = (total_ac_kwh / total_window_h) * 1000.0
+            paced_w = math.ceil(raw_w / step_w) * step_w
+            paced_w = min(config.max_charge_power_w, max(min_eff_w, paced_w))
+
+            is_gently_paced = paced_w < config.max_charge_power_w - 25.0
+            base_reason = result[start].reason
+
+            soc = start_soc
+            for offset, k in enumerate(range(start, expanded_end + 1)):
+                slot_k = result[k]
+                dt_h = durations_h[offset]
+                remaining_bat_kwh = max(0.0, (target_soc - soc) / 100.0 * config.capacity_kwh)
+                if remaining_bat_kwh <= 1e-4:
+                    result[k] = PlanSlot(
+                        starts_at=slot_k.starts_at,
+                        ends_at=slot_k.ends_at,
+                        price_eur_kwh=slot_k.price_eur_kwh,
+                        action=ControlAction.HOLD,
+                        target_power_w=0.0,
+                        projected_soc_pct=round(target_soc, 2),
+                        reason=slot_k.reason if slot_k.action == ControlAction.HOLD else "Target SoC reached",
+                    )
+                    continue
+
+                max_add_bat_kwh = (paced_w / 1000.0) * dt_h * eta_chg
+                added_bat_kwh = min(remaining_bat_kwh, max_add_bat_kwh)
+                soc = min(target_soc, soc + (added_bat_kwh / config.capacity_kwh) * 100.0)
+
+                reason = slot_k.reason if slot_k.action == ControlAction.CHARGE else base_reason
+                if is_gently_paced and "paced" not in reason:
+                    reason = f"{reason} (paced {paced_w:.0f} W)"
+
+                result[k] = PlanSlot(
+                    starts_at=slot_k.starts_at,
+                    ends_at=slot_k.ends_at,
+                    price_eur_kwh=slot_k.price_eur_kwh,
+                    action=ControlAction.CHARGE,
+                    target_power_w=round(paced_w, 1),
+                    projected_soc_pct=round(min(100.0, max(0.0, soc)), 2),
+                    reason=reason,
+                )
+
+            idx = expanded_end + 1
+
+        return result
 
     @staticmethod
     def _group_planned_windows(slots: list[PlanSlot]) -> list[PlannedWindow]:

@@ -28,10 +28,12 @@ from .const import (
     CONF_ADAPTIVE_LOAD_PROFILE,
     CONF_ASSUMED_DISCHARGE_LOAD_W,
     CONF_BATTERY_PURCHASE_PRICE_EUR,
+    CONF_CALIBRATION_INTERVAL_DAYS,
     CONF_CAPACITY_KWH,
     CONF_CYCLE_COST_EUR_KWH,
     CONF_DAILY_CONSUMPTION_KWH,
     CONF_DISCHARGE_MODE,
+    CONF_DYNAMIC_CHARGE_PACING,
     CONF_GRID_POWER_ENTITY,
     CONF_INITIAL_SIM_SOC_PCT,
     CONF_MANUAL_OVERRIDE_TIMEOUT_HOURS,
@@ -53,16 +55,19 @@ from .const import (
     CONF_SHELLY_EMULATOR_PORTS,
     CONF_SHELLY_EMULATOR_POWER_OFFSET_W,
     CONF_SIMULATION_MODE,
+    CONF_TIBBER_FALLBACK_MODE,
     CONF_TIBBER_HOME_ID,
     CONF_TIBBER_HOME_NAME,
     CONF_TIBBER_TOKEN,
     DEFAULT_ADAPTIVE_LOAD_PROFILE,
     DEFAULT_ASSUMED_DISCHARGE_LOAD_W,
     DEFAULT_BATTERY_PURCHASE_PRICE_EUR,
+    DEFAULT_CALIBRATION_INTERVAL_DAYS,
     DEFAULT_CAPACITY_KWH,
     DEFAULT_CYCLE_COST_EUR_KWH,
     DEFAULT_DAILY_CONSUMPTION_KWH,
     DEFAULT_DISCHARGE_MODE,
+    DEFAULT_DYNAMIC_CHARGE_PACING,
     DEFAULT_INITIAL_SIM_SOC_PCT,
     DEFAULT_MANUAL_OVERRIDE_TIMEOUT_HOURS,
     DEFAULT_MARSTEK_PORT,
@@ -79,6 +84,7 @@ from .const import (
     DEFAULT_SHELLY_EMULATOR_PORTS,
     DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
     DEFAULT_SIMULATION_MODE,
+    DEFAULT_TIBBER_FALLBACK_MODE,
     DOMAIN,
     MARSTEK_DISCOVERY_TIMEOUT_SECONDS,
 )
@@ -465,6 +471,34 @@ class MarstekTibberOptionsFlow(OptionsFlow):
                 ),
             )
 
+            merged[CONF_DYNAMIC_CHARGE_PACING] = bool(
+                merged.get(CONF_DYNAMIC_CHARGE_PACING, DEFAULT_DYNAMIC_CHARGE_PACING)
+            )
+            merged[CONF_CALIBRATION_INTERVAL_DAYS] = max(
+                0,
+                min(
+                    90,
+                    int(
+                        round(
+                            float(
+                                merged.get(
+                                    CONF_CALIBRATION_INTERVAL_DAYS,
+                                    DEFAULT_CALIBRATION_INTERVAL_DAYS,
+                                )
+                            )
+                        )
+                    ),
+                ),
+            )
+            raw_fb = str(
+                merged.get(CONF_TIBBER_FALLBACK_MODE, DEFAULT_TIBBER_FALLBACK_MODE)
+            )
+            merged[CONF_TIBBER_FALLBACK_MODE] = (
+                raw_fb
+                if raw_fb in ("auto_self_consumption", "hold")
+                else DEFAULT_TIBBER_FALLBACK_MODE
+            )
+
             merged[CONF_MAX_CHARGE_CYCLES_PER_DAY] = int(
                 round(
                     float(
@@ -749,6 +783,49 @@ class MarstekTibberOptionsFlow(OptionsFlow):
                             {
                                 "value": "passive_power",
                                 "label": "Passive (Dynamic Power via Grid Meter)",
+                            },
+                        ],
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+                vol.Required(
+                    CONF_DYNAMIC_CHARGE_PACING,
+                    default=bool(
+                        self._current(
+                            CONF_DYNAMIC_CHARGE_PACING, DEFAULT_DYNAMIC_CHARGE_PACING
+                        )
+                    ),
+                ): BooleanSelector(),
+                vol.Required(
+                    CONF_CALIBRATION_INTERVAL_DAYS,
+                    default=int(
+                        self._current(
+                            CONF_CALIBRATION_INTERVAL_DAYS,
+                            DEFAULT_CALIBRATION_INTERVAL_DAYS,
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0, max=90, step=1, unit_of_measurement="d", mode=NumberSelectorMode.BOX
+                    )
+                ),
+                vol.Required(
+                    CONF_TIBBER_FALLBACK_MODE,
+                    default=str(
+                        self._current(
+                            CONF_TIBBER_FALLBACK_MODE, DEFAULT_TIBBER_FALLBACK_MODE
+                        )
+                    ),
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[
+                            {
+                                "value": "auto_self_consumption",
+                                "label": "Auto (Self-Consumption via Shelly / CT)",
+                            },
+                            {
+                                "value": "hold",
+                                "label": "Hold (Passive 0 W Standby)",
                             },
                         ],
                         mode=SelectSelectorMode.DROPDOWN,

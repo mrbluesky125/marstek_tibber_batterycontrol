@@ -6,25 +6,27 @@ import asyncio
 import logging
 import socket
 import time
-from dataclasses import dataclass, field
-from datetime import timedelta
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_ADAPTIVE_LOAD_PROFILE,
     CONF_ASSUMED_DISCHARGE_LOAD_W,
     CONF_BATTERY_PURCHASE_PRICE_EUR,
+    CONF_CALIBRATION_INTERVAL_DAYS,
     CONF_CAPACITY_KWH,
     CONF_CONTROLLER_ENABLED,
     CONF_CYCLE_COST_EUR_KWH,
     CONF_DAILY_CONSUMPTION_KWH,
     CONF_DISCHARGE_MODE,
+    CONF_DYNAMIC_CHARGE_PACING,
     CONF_GRID_POWER_ENTITY,
     CONF_INITIAL_SIM_SOC_PCT,
     CONF_MANUAL_OVERRIDE_TIMEOUT_HOURS,
@@ -46,16 +48,19 @@ from .const import (
     CONF_SHELLY_EMULATOR_PORTS,
     CONF_SHELLY_EMULATOR_POWER_OFFSET_W,
     CONF_SIMULATION_MODE,
+    CONF_TIBBER_FALLBACK_MODE,
     CONF_TIBBER_HOME_ID,
     CONF_TIBBER_TOKEN,
     DEFAULT_ADAPTIVE_LOAD_PROFILE,
     DEFAULT_ASSUMED_DISCHARGE_LOAD_W,
     DEFAULT_BATTERY_PURCHASE_PRICE_EUR,
+    DEFAULT_CALIBRATION_INTERVAL_DAYS,
     DEFAULT_CAPACITY_KWH,
     DEFAULT_CONTROLLER_ENABLED,
     DEFAULT_CYCLE_COST_EUR_KWH,
     DEFAULT_DAILY_CONSUMPTION_KWH,
     DEFAULT_DISCHARGE_MODE,
+    DEFAULT_DYNAMIC_CHARGE_PACING,
     DEFAULT_INITIAL_SIM_SOC_PCT,
     DEFAULT_MANUAL_OVERRIDE_TIMEOUT_HOURS,
     DEFAULT_MARSTEK_PORT,
@@ -72,7 +77,9 @@ from .const import (
     DEFAULT_SHELLY_EMULATOR_PORTS,
     DEFAULT_SHELLY_EMULATOR_POWER_OFFSET_W,
     DEFAULT_SIMULATION_MODE,
+    DEFAULT_TIBBER_FALLBACK_MODE,
     DOMAIN,
+    MARSTEK_OFFLINE_REPAIR_MINUTES,
     MAX_SWITCH_HISTORY,
     STORAGE_KEY_PREFIX,
     STORAGE_VERSION,
@@ -83,6 +90,7 @@ from .core.metrics import ChannelMetricsSnapshot
 from .core.models import (
     BatteryCommand,
     BatteryStatus,
+    CalibrationState,
     ControlAction,
     ControllerConfig,
     DischargeMode,
@@ -95,13 +103,14 @@ from .core.models import (
     SavingsState,
     ShellyEmulatorStatus,
     SwitchingEvent,
+    TibberFallbackMode,
 )
 from .core.optimizer import OptimizationStrategy, SpreadSlotStrategy
 from .core.savings import SavingsTracker
 from .core.simulator import BatterySimulator
 from .drivers.base import BatteryDriver, BatteryDriverError
 from .drivers.marstek_udp import MarstekUdpDriver
-from .providers.base import PriceProvider, PriceProviderError
+from .providers.base import PriceProvider, PriceProviderAuthError, PriceProviderError
 from .providers.shelly_udp_emulator import (
     ShellyPro3EmUdpEmulator,
     create_pulse_backed_shelly_emulator,
@@ -109,6 +118,14 @@ from .providers.shelly_udp_emulator import (
 )
 from .providers.tibber import AsyncHttpSession, TibberGraphQLProvider
 from .providers.tibber_pulse_local import TibberPulseLocalClient, normalize_pulse_host
+from .repairs import (
+    ISSUE_MARSTEK_OFFLINE,
+    ISSUE_SHELLY_EMULATOR_BIND_FAILED,
+    ISSUE_TIBBER_AUTH_FAILED,
+    ISSUE_TIBBER_PRICES_EXPIRED,
+    clear_repair_issue,
+    report_repair_issue,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _PERSIST_INTERVAL_SECONDS = 300.0
@@ -139,6 +156,8 @@ class CoordinatorData:
     )
     load_profile: AdaptiveLoadProfile = field(default_factory=AdaptiveLoadProfile)
     manual_override: ManualOverrideState = field(default_factory=ManualOverrideState)
+    calibration_state: CalibrationState = field(default_factory=CalibrationState)
+    calibration_due: bool = False
     active_roi: dict[str, Any] = field(default_factory=dict)
     prices: list[PriceSlot] = field(default_factory=list)
     grid_power_w: float | None = None
@@ -281,9 +300,11 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.live_tracker = SavingsTracker()
         self.live_metering = LiveMeteringTracker(self.live_tracker)
 
-        # Self-learning weekday/weekend 24h load profile & manual control override
+        # Self-learning weekday/weekend 24h load profile, manual override & LFP calibration
         self.load_profile = AdaptiveLoadProfile()
         self.manual_override = ManualOverrideState()
+        self.calibration = CalibrationState()
+        self._marstek_offline_since: datetime | None = None
 
         # Persistent chronological log of ON/OFF switching transitions (newest first)
         self.switch_history: list[SwitchingEvent] = []
@@ -338,6 +359,14 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             discharge_mode = DischargeMode(raw_discharge_mode)
         except ValueError:
             discharge_mode = DischargeMode.AUTO_SELF_CONSUMPTION
+
+        raw_fallback_mode = str(
+            self._get_setting(CONF_TIBBER_FALLBACK_MODE, DEFAULT_TIBBER_FALLBACK_MODE)
+        )
+        try:
+            tibber_fallback_mode = TibberFallbackMode(raw_fallback_mode)
+        except ValueError:
+            tibber_fallback_mode = TibberFallbackMode.AUTO_SELF_CONSUMPTION
 
         return ControllerConfig(
             capacity_kwh=float(self._get_setting(CONF_CAPACITY_KWH, DEFAULT_CAPACITY_KWH)),
@@ -399,6 +428,21 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     CONF_MANUAL_OVERRIDE_TIMEOUT_HOURS, DEFAULT_MANUAL_OVERRIDE_TIMEOUT_HOURS
                 )
             ),
+            dynamic_charge_pacing=bool(
+                self._get_setting(
+                    CONF_DYNAMIC_CHARGE_PACING, DEFAULT_DYNAMIC_CHARGE_PACING
+                )
+            ),
+            calibration_interval_days=int(
+                round(
+                    float(
+                        self._get_setting(
+                            CONF_CALIBRATION_INTERVAL_DAYS, DEFAULT_CALIBRATION_INTERVAL_DAYS
+                        )
+                    )
+                )
+            ),
+            tibber_fallback_mode=tibber_fallback_mode,
         ).sanitized()
 
     def reload_runtime_config(self) -> None:
@@ -559,15 +603,36 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 try:
                     await self.shelly_emulator.start()
                     await self._async_register_shelly_mdns()
+                    clear_repair_issue(
+                        self.hass,
+                        entry_id=self.entry.entry_id,
+                        issue_key=ISSUE_SHELLY_EMULATOR_BIND_FAILED,
+                    )
                 except OSError as err:
+                    report_repair_issue(
+                        self.hass,
+                        entry_id=self.entry.entry_id,
+                        issue_key=ISSUE_SHELLY_EMULATOR_BIND_FAILED,
+                        severity="error",
+                        placeholders={
+                            "ports": ", ".join(str(p) for p in self._shelly_emulator_ports),
+                            "error": str(err),
+                        },
+                    )
                     _LOGGER.error(
                         "Failed to start Shelly Pro 3EM UDP emulator on ports %s: %s",
                         self._shelly_emulator_ports,
                         err,
                     )
-            elif not should_run and self.shelly_emulator.running:
-                await self._async_unregister_shelly_mdns()
-                await self.shelly_emulator.stop()
+            elif not should_run:
+                clear_repair_issue(
+                    self.hass,
+                    entry_id=self.entry.entry_id,
+                    issue_key=ISSUE_SHELLY_EMULATOR_BIND_FAILED,
+                )
+                if self.shelly_emulator.running:
+                    await self._async_unregister_shelly_mdns()
+                    await self.shelly_emulator.stop()
 
     async def async_stop_shelly_emulator(self) -> None:
         """Unconditionally stop the Shelly Pro 3EM UDP emulator and release UDP sockets."""
@@ -577,7 +642,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 await self.shelly_emulator.stop()
 
     async def async_initialize(self) -> None:
-        """Restore persisted simulation, live savings, load profile, override, and history."""
+        """Restore persisted simulation, live savings, load profile, override, calibration, and history."""
         stored = await self._store.async_load()
         if isinstance(stored, dict):
             if stored.get("schema") == 2:
@@ -592,6 +657,8 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     self.manual_override = ManualOverrideState.from_dict(
                         stored["manual_override"]
                     )
+                if isinstance(stored.get("calibration"), dict):
+                    self.calibration = CalibrationState.from_dict(stored["calibration"])
                 raw_history = stored.get("switch_history")
                 if isinstance(raw_history, list):
                     restored_events: list[SwitchingEvent] = []
@@ -620,7 +687,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self.sim_tracker.state.soc_pct = max(0.0, min(100.0, initial_soc))
 
     async def async_persist_state(self, *, force: bool = False) -> None:
-        """Persist simulation, live accounting, load profile, override, and history."""
+        """Persist simulation, live accounting, load profile, override, calibration, and history."""
         now_mono = time.monotonic()
         if not force and (now_mono - self._last_persist_monotonic) < _PERSIST_INTERVAL_SECONDS:
             return
@@ -631,6 +698,7 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             "switch_history": [ev.to_dict() for ev in self.switch_history[:MAX_SWITCH_HISTORY]],
             "load_profile": self.load_profile.to_dict(),
             "manual_override": self.manual_override.to_dict(),
+            "calibration": self.calibration.to_dict(),
         }
         await self._store.async_save(payload)
         self._last_persist_monotonic = now_mono
@@ -775,6 +843,46 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._last_recorded_is_live = is_live
         return True
 
+    @staticmethod
+    def _build_outage_fallback_plan(
+        *,
+        now: datetime,
+        config: ControllerConfig,
+        used_cycles_today: int,
+        detail: str | None = None,
+    ) -> OptimizationPlan:
+        """Construct a safe fallback plan when Tibber prices are unavailable past cache expiry."""
+        suffix = f" ({detail})" if detail else ""
+        if not config.controller_enabled:
+            action = ControlAction.IDLE
+            reason = f"Controller disabled (Tibber prices unavailable){suffix}"
+        elif config.tibber_fallback_mode == TibberFallbackMode.AUTO_SELF_CONSUMPTION:
+            action = ControlAction.DISCHARGE
+            reason = f"Tibber outage fallback: Auto self-consumption{suffix}"
+        else:
+            action = ControlAction.HOLD
+            reason = f"Tibber outage fallback: Hold (Passive 0 W){suffix}"
+
+        return OptimizationPlan(
+            generated_at=now,
+            current_action=action,
+            current_reason=reason,
+            current_price_eur_kwh=None,
+            break_even_discharge_price_eur_kwh=None,
+            cheapest_price_eur_kwh=None,
+            most_expensive_price_eur_kwh=None,
+            daily_spread_eur_kwh=None,
+            next_charge_start=None,
+            next_discharge_start=None,
+            expected_profit_eur=0.0,
+            planned_charge_cycles_today=used_cycles_today,
+            recommended_charge_power_w=None,
+            fallback_active=True,
+            calibration_active=False,
+            slots=[],
+            windows=[],
+        )
+
     async def _async_update_data(self) -> CoordinatorData:
         """Fetch Tibber prices, local Pulse & Marstek status, run optimizer, step active tracker & apply control."""
         now = dt_util.now()
@@ -786,18 +894,73 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
         force_refresh = self._force_price_refresh
         self._force_price_refresh = False
 
+        prices: list[PriceSlot] = []
+        tibber_error: str | None = None
         try:
             prices = await self.price_provider.async_get_prices(
                 home_id=str(home_id) if home_id else None,
                 now=now,
                 force_refresh=force_refresh,
             )
+            clear_repair_issue(
+                self.hass,
+                entry_id=self.entry.entry_id,
+                issue_key=ISSUE_TIBBER_AUTH_FAILED,
+            )
+        except PriceProviderAuthError as err:
+            tibber_error = str(err)
+            report_repair_issue(
+                self.hass,
+                entry_id=self.entry.entry_id,
+                issue_key=ISSUE_TIBBER_AUTH_FAILED,
+                severity="error",
+                placeholders={"error": tibber_error},
+            )
+            _LOGGER.error(
+                "Tibber authentication failed (%s); entering safe fallback mode (%s)",
+                err,
+                cfg.tibber_fallback_mode.value,
+            )
         except PriceProviderError as err:
-            raise UpdateFailed(f"Failed to fetch Tibber prices: {err}") from err
+            tibber_error = str(err)
+            clear_repair_issue(
+                self.hass,
+                entry_id=self.entry.entry_id,
+                issue_key=ISSUE_TIBBER_AUTH_FAILED,
+            )
+            _LOGGER.warning(
+                "Tibber prices unavailable (%s); entering safe fallback mode (%s)",
+                err,
+                cfg.tibber_fallback_mode.value,
+            )
 
         battery_status = await self.battery_driver.async_get_status()
         pulse_status = await self.pulse_client.async_get_status()
         grid_power_w, grid_power_source = self._resolve_grid_power_w(pulse_status)
+
+        # Proactive HA Repair Issue when Marstek stays offline for >= 15 min in live mode
+        if is_live and self.battery_driver.is_configured and not battery_status.available:
+            if self._marstek_offline_since is None:
+                self._marstek_offline_since = now
+            offline_minutes = (now - self._marstek_offline_since).total_seconds() / 60.0
+            if offline_minutes >= MARSTEK_OFFLINE_REPAIR_MINUTES:
+                report_repair_issue(
+                    self.hass,
+                    entry_id=self.entry.entry_id,
+                    issue_key=ISSUE_MARSTEK_OFFLINE,
+                    severity="warning",
+                    placeholders={
+                        "host": self._host,
+                        "minutes": str(int(round(offline_minutes))),
+                    },
+                )
+        else:
+            self._marstek_offline_since = None
+            clear_repair_issue(
+                self.hass,
+                entry_id=self.entry.entry_id,
+                issue_key=ISSUE_MARSTEK_OFFLINE,
+            )
 
         # Learn actual household consumption separately for weekday vs. weekend
         if grid_power_w is not None:
@@ -810,10 +973,11 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self.load_profile.pause()
 
         current_price_slot = next((s for s in prices if s.contains(now)), None)
+        has_valid_prices = any(s.ends_at > now for s in prices)
         ref_price = (
             current_price_slot.total
             if current_price_slot
-            else (prices[0].total if prices else None)
+            else (prices[0].total if has_valid_prices else None)
         )
 
         # Update live metering FIRST in live mode so the optimizer sees the real live
@@ -843,40 +1007,81 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             cycles_used_today = self.sim_tracker.state.daily_charge_cycles
             currently_charging = self.sim_tracker.state.in_charge_cycle
 
-        load_forecast = (
-            self.load_profile.build_forecast_for_slots(
-                prices, daily_consumption_kwh=cfg.daily_consumption_kwh
-            )
-            if cfg.adaptive_load_profile and self.load_profile.has_learned_data and prices
-            else None
-        )
-        context = OptimizationContext(
-            load_forecast_w_by_slot=load_forecast,
-            current_grid_power_w=grid_power_w,
-            charge_cycles_used_today=cycles_used_today,
-            currently_charging=currently_charging,
-        )
-        plan = self.strategy.plan(
+        # Periodic LFP 100% cell-balancing / BMS SoC calibration
+        calibration_changed = self.calibration.record_soc(soc_pct=planning_soc, now=now)
+        calibration_due = self.calibration.is_due(
             now=now,
-            prices=prices,
-            current_soc_pct=planning_soc,
-            stored_energy_price_eur_kwh=stored_price_for_plan,
-            config=cfg,
-            context=context,
+            interval_days=cfg.calibration_interval_days,
+            max_soc_pct=cfg.max_soc_pct,
         )
+        planning_cfg = replace(cfg, max_soc_pct=100.0) if calibration_due else cfg
+
+        if not has_valid_prices:
+            report_repair_issue(
+                self.hass,
+                entry_id=self.entry.entry_id,
+                issue_key=ISSUE_TIBBER_PRICES_EXPIRED,
+                severity="warning",
+                placeholders={"fallback_mode": cfg.tibber_fallback_mode.value},
+            )
+            plan = self._build_outage_fallback_plan(
+                now=now,
+                config=cfg,
+                used_cycles_today=cycles_used_today,
+                detail=tibber_error or "no active or future price slots",
+            )
+        else:
+            clear_repair_issue(
+                self.hass,
+                entry_id=self.entry.entry_id,
+                issue_key=ISSUE_TIBBER_PRICES_EXPIRED,
+            )
+            load_forecast = (
+                self.load_profile.build_forecast_for_slots(
+                    prices, daily_consumption_kwh=cfg.daily_consumption_kwh
+                )
+                if cfg.adaptive_load_profile and self.load_profile.has_learned_data and prices
+                else None
+            )
+            context = OptimizationContext(
+                load_forecast_w_by_slot=load_forecast,
+                current_grid_power_w=grid_power_w,
+                charge_cycles_used_today=cycles_used_today,
+                currently_charging=currently_charging,
+            )
+            plan = self.strategy.plan(
+                now=now,
+                prices=prices,
+                current_soc_pct=planning_soc,
+                stored_energy_price_eur_kwh=stored_price_for_plan,
+                config=planning_cfg,
+                context=context,
+            )
+            if calibration_due:
+                plan.calibration_active = True
+                if plan.current_action == ControlAction.CHARGE:
+                    plan.current_reason = f"{plan.current_reason} [LFP 100% calibration]"
 
         # Apply manual override (if active) while preserving SoC safety limits and dry-run guard
         override_expired = self.manual_override.clear_if_expired(now)
-        if self.manual_override.is_active(now):
+        override_active = self.manual_override.is_active(now)
+        if override_active:
             overridden_action, overridden_reason = self.manual_override.resolve_action(
                 planned_action=plan.current_action,
                 planned_reason=plan.current_reason,
                 now=now,
                 current_soc_pct=planning_soc,
-                config=cfg,
+                config=planning_cfg,
             )
             plan.current_action = overridden_action
             plan.current_reason = overridden_reason
+            plan.recommended_charge_power_w = None
+
+        effective_charge_w = (
+            plan.recommended_charge_power_w
+            if (plan.current_action == ControlAction.CHARGE and not override_active)
+            else None
+        )
 
         # Step digital twin only in simulation mode
         if cfg.simulation_mode:
@@ -885,7 +1090,8 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 action=plan.current_action,
                 price_eur_kwh=plan.current_price_eur_kwh,
                 grid_power_w=grid_power_w,
-                config=cfg,
+                config=planning_cfg,
+                charge_power_w=effective_charge_w,
             )
 
         last_command: BatteryCommand | None = None
@@ -899,16 +1105,27 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             default_source=default_emulator_source,
         )
         last_error: str | None = (
-            battery_status.last_error
+            tibber_error
+            or battery_status.last_error
             or pulse_status.last_error
             or shelly_emulator_status.last_error
+        )
+        command_cfg = (
+            replace(planning_cfg, discharge_mode=DischargeMode.AUTO_SELF_CONSUMPTION)
+            if (
+                plan.fallback_active
+                and not override_active
+                and cfg.tibber_fallback_mode == TibberFallbackMode.AUTO_SELF_CONSUMPTION
+            )
+            else planning_cfg
         )
         try:
             if cfg.simulation_mode or battery_status.available:
                 last_command = await self.battery_driver.async_apply_action(
                     action=plan.current_action,
-                    config=cfg,
+                    config=command_cfg,
                     grid_power_w=grid_power_w,
+                    charge_power_w=effective_charge_w,
                     dry_run=cfg.simulation_mode,
                 )
         except BatteryDriverError as err:
@@ -924,7 +1141,9 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             soc_pct=planning_soc,
             reason=plan.current_reason,
         )
-        await self.async_persist_state(force=state_changed or override_expired)
+        await self.async_persist_state(
+            force=state_changed or override_expired or calibration_changed
+        )
 
         active_savings_state = (
             self.sim_tracker.state if cfg.simulation_mode else self.live_tracker.state
@@ -948,6 +1167,11 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 mode=self.manual_override.mode,
                 expires_at=self.manual_override.expires_at,
             ),
+            calibration_state=CalibrationState(
+                last_calibrated_at=self.calibration.last_calibrated_at,
+                initialized_at=self.calibration.initialized_at,
+            ),
+            calibration_due=calibration_due,
             active_roi=active_roi,
             prices=prices,
             grid_power_w=grid_power_w,

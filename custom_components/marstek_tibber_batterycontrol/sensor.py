@@ -63,6 +63,20 @@ def _planned_action_attrs(data: CoordinatorData) -> dict[str, Any]:
         ),
         "adaptive_load_profile_enabled": data.config.adaptive_load_profile,
         "adaptive_load_profile_coverage_pct": data.load_profile.coverage_pct,
+        "dynamic_charge_pacing": data.config.dynamic_charge_pacing,
+        "recommended_charge_power_w": plan.recommended_charge_power_w,
+        "lfp_calibration_due": data.calibration_due,
+        "lfp_calibration_interval_days": data.config.calibration_interval_days,
+        "last_lfp_calibration_at": (
+            data.calibration_state.last_calibrated_at.isoformat()
+            if data.calibration_state.last_calibrated_at
+            else None
+        ),
+        "days_since_lfp_calibration": data.calibration_state.days_since_last(
+            plan.generated_at
+        ),
+        "tibber_fallback_mode": data.config.tibber_fallback_mode.value,
+        "tibber_fallback_active": plan.fallback_active,
         "price_resolution": data.price_resolution,
         "capacity_kwh": data.config.capacity_kwh,
         "daily_consumption_kwh": data.config.daily_consumption_kwh,

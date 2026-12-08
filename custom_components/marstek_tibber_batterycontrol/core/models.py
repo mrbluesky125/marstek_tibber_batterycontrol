@@ -24,6 +24,13 @@ class DischargeMode(StrEnum):
     PASSIVE_POWER = "passive_power"
 
 
+class TibberFallbackMode(StrEnum):
+    """Safe fallback behavior when Tibber prices are unavailable past cache expiry."""
+
+    AUTO_SELF_CONSUMPTION = "auto_self_consumption"
+    HOLD = "hold"
+
+
 class ManualOverrideMode(StrEnum):
     """Manual override mode superseding the optimizer until auto-reset or manual clear."""
 
@@ -31,6 +38,72 @@ class ManualOverrideMode(StrEnum):
     FORCE_CHARGE = "force_charge"
     FORCE_HOLD = "force_hold"
     FORCE_DISCHARGE = "force_discharge"
+
+
+@dataclass(slots=True)
+class CalibrationState:
+    """Tracks periodic 100% LFP cell-balancing / BMS SoC calibration."""
+
+    last_calibrated_at: datetime | None = None
+    initialized_at: datetime | None = None
+
+    def record_soc(self, *, soc_pct: float | None, now: datetime) -> bool:
+        """Record observed SoC; returns True when a full 100% calibration completes."""
+        changed = False
+        if self.initialized_at is None:
+            self.initialized_at = now
+            changed = True
+        if soc_pct is not None and soc_pct >= 99.0:
+            if (
+                self.last_calibrated_at is None
+                or (now - self.last_calibrated_at).total_seconds() >= 3600.0
+            ):
+                changed = True
+            self.last_calibrated_at = now
+        return changed
+
+    def is_due(self, *, now: datetime, interval_days: int, max_soc_pct: float) -> bool:
+        """Return True when periodic 100% LFP calibration is due."""
+        if interval_days <= 0 or max_soc_pct >= 99.5:
+            return False
+        anchor = self.last_calibrated_at or self.initialized_at
+        if anchor is None:
+            return False
+        return (now - anchor).total_seconds() >= interval_days * 86400.0
+
+    def days_since_last(self, now: datetime) -> float | None:
+        """Return elapsed days since last 100% calibration (or initialization)."""
+        anchor = self.last_calibrated_at or self.initialized_at
+        if anchor is None:
+            return None
+        return round(max(0.0, (now - anchor).total_seconds() / 86400.0), 1)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize calibration state for persistent HA storage."""
+        return {
+            "last_calibrated_at": (
+                self.last_calibrated_at.isoformat() if self.last_calibrated_at else None
+            ),
+            "initialized_at": (
+                self.initialized_at.isoformat() if self.initialized_at else None
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CalibrationState:
+        """Restore calibration state safely from persistent HA storage."""
+        def _parse(val: Any) -> datetime | None:
+            if isinstance(val, str):
+                try:
+                    return datetime.fromisoformat(val)
+                except ValueError:
+                    return None
+            return None
+
+        return cls(
+            last_calibrated_at=_parse(data.get("last_calibrated_at")),
+            initialized_at=_parse(data.get("initialized_at")),
+        )
 
 
 @dataclass(slots=True)
@@ -259,6 +332,9 @@ class ControllerConfig:
     adaptive_load_profile: bool = True
     battery_purchase_price_eur: float = 0.0
     manual_override_timeout_hours: float = 2.0
+    dynamic_charge_pacing: bool = True
+    calibration_interval_days: int = 21
+    tibber_fallback_mode: TibberFallbackMode = TibberFallbackMode.AUTO_SELF_CONSUMPTION
 
     def sanitized(self) -> ControllerConfig:
         """Return a copy with safe bounded numerical values."""
@@ -287,6 +363,11 @@ class ControllerConfig:
             manual_override_timeout_hours=max(
                 0.0, min(48.0, float(self.manual_override_timeout_hours))
             ),
+            dynamic_charge_pacing=bool(self.dynamic_charge_pacing),
+            calibration_interval_days=max(
+                0, min(90, int(round(self.calibration_interval_days)))
+            ),
+            tibber_fallback_mode=self.tibber_fallback_mode,
         )
 
 
@@ -433,6 +514,9 @@ class OptimizationPlan:
     next_discharge_start: datetime | None
     expected_profit_eur: float = 0.0
     planned_charge_cycles_today: int = 0
+    recommended_charge_power_w: float | None = None
+    fallback_active: bool = False
+    calibration_active: bool = False
     slots: list[PlanSlot] = field(default_factory=list)
     windows: list[PlannedWindow] = field(default_factory=list)
 

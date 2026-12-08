@@ -543,6 +543,7 @@ class MarstekUdpDriver:
         action: ControlAction,
         config: ControllerConfig,
         grid_power_w: float | None = None,
+        charge_power_w: float | None = None,
     ) -> BatteryCommand | None:
         """Build the ES.SetMode JSON-RPC payload for the desired high-level action."""
         cfg = config.sanitized()
@@ -551,7 +552,12 @@ class MarstekUdpDriver:
 
         if action == ControlAction.CHARGE:
             # Marstek Passive mode convention: negative power = charge from grid
-            target_w = -int(round(cfg.max_charge_power_w))
+            eff_charge_w = (
+                min(cfg.max_charge_power_w, max(100.0, float(charge_power_w)))
+                if charge_power_w is not None
+                else cfg.max_charge_power_w
+            )
+            target_w = -int(round(eff_charge_w))
             params: dict[str, Any] = {
                 "id": 0,
                 "config": {
@@ -643,13 +649,19 @@ class MarstekUdpDriver:
         action: ControlAction,
         config: ControllerConfig,
         grid_power_w: float | None = None,
+        charge_power_w: float | None = None,
         dry_run: bool = True,
     ) -> BatteryCommand | None:
         """Build and optionally transmit the control command to the Venus E 3.0.
 
         Guaranteed read-only when ``dry_run=True`` or ``config.simulation_mode=True``.
         """
-        cmd = self.build_command(action=action, config=config, grid_power_w=grid_power_w)
+        cmd = self.build_command(
+            action=action,
+            config=config,
+            grid_power_w=grid_power_w,
+            charge_power_w=charge_power_w,
+        )
         if cmd is None:
             return None
 
