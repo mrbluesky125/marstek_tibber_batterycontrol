@@ -13,7 +13,7 @@ from homeassistant.components.number import (
     NumberMode,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, UnitOfEnergy, UnitOfPower
+from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfEnergy, UnitOfPower
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -41,6 +41,7 @@ class MarstekTibberNumberDescription(NumberEntityDescription):
     option_key: str
     value_fn: Callable[[ControllerConfig], float]
     to_option_fn: Callable[[float], Any] = lambda v: v
+    entity_category: EntityCategory | None = EntityCategory.CONFIG
 
 
 NUMBER_DESCRIPTIONS: tuple[MarstekTibberNumberDescription, ...] = (

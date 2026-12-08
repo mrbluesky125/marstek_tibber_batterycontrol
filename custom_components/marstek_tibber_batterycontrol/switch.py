@@ -17,7 +17,7 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import MarstekTibberCoordinator
-from .entity import MarstekTibberEntity
+from .entity import DeviceRole, MarstekTibberEntity
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -25,6 +25,7 @@ class MarstekTibberSwitchDescription(SwitchEntityDescription):
     """Describes a switch bound to a boolean runtime option."""
 
     option_key: str
+    device_role: DeviceRole = DeviceRole.CONTROLLER
 
 
 SWITCH_DESCRIPTIONS: tuple[MarstekTibberSwitchDescription, ...] = (
@@ -33,12 +34,14 @@ SWITCH_DESCRIPTIONS: tuple[MarstekTibberSwitchDescription, ...] = (
         translation_key="simulation_mode",
         option_key=CONF_SIMULATION_MODE,
         icon="mdi:flask-outline",
+        device_role=DeviceRole.SIMULATION,
     ),
     MarstekTibberSwitchDescription(
         key="controller_enabled",
         translation_key="controller_enabled",
         option_key=CONF_CONTROLLER_ENABLED,
         icon="mdi:power",
+        device_role=DeviceRole.CONTROLLER,
     ),
 )
 
@@ -48,6 +51,7 @@ EMULATOR_SWITCH_DESCRIPTIONS: tuple[MarstekTibberSwitchDescription, ...] = (
         translation_key="shelly_udp_emulator",
         option_key=CONF_SHELLY_EMULATOR_ENABLED,
         icon="mdi:broadcast",
+        device_role=DeviceRole.SHELLY_EMULATOR,
     ),
 )
 
@@ -79,7 +83,7 @@ class MarstekTibberSwitch(MarstekTibberEntity, SwitchEntity):
         description: MarstekTibberSwitchDescription,
     ) -> None:
         """Initialize the switch."""
-        super().__init__(coordinator, description.key)
+        super().__init__(coordinator, description.key, device_role=description.device_role)
         self.entity_description = description
 
     @property

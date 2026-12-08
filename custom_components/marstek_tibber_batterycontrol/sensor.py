@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -29,7 +29,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
 from .coordinator import CoordinatorData, MarstekTibberCoordinator
 from .core.models import ControlAction, SavingsState
-from .entity import MarstekTibberEntity
+from .entity import DeviceRole, MarstekTibberEntity
 
 PRICE_UNIT = "EUR/kWh"
 CURRENCY_EUR = "EUR"
@@ -41,6 +41,7 @@ class MarstekTibberSensorDescription(SensorEntityDescription):
 
     value_fn: Callable[[CoordinatorData], Any]
     attrs_fn: Callable[[CoordinatorData], dict[str, Any]] | None = None
+    device_role: DeviceRole = DeviceRole.CONTROLLER
 
 
 def _active_savings(data: CoordinatorData) -> SavingsState:
@@ -411,6 +412,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         key="last_switch_time",
         translation_key="last_switch_time",
         device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:history",
         value_fn=lambda d: d.switch_history[0].timestamp if d.switch_history else None,
         attrs_fn=_switch_history_attrs,
@@ -536,6 +538,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
     MarstekTibberSensorDescription(
         key="marstek_operating_mode",
         translation_key="marstek_operating_mode",
+        entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:cog-outline",
         value_fn=lambda d: d.battery_status.operating_mode,
     ),
@@ -623,7 +626,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
             "planned_charge_cycles_today": d.plan.planned_charge_cycles_today,
         },
     ),
-    # --- Digital Twin Simulation (Dry-Run) ---
+    # --- Digital Twin Simulation (Dry-Run Sub-Device) ---
     MarstekTibberSensorDescription(
         key="simulated_soc",
         translation_key="simulated_soc",
@@ -631,6 +634,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=PERCENTAGE,
         suggested_display_precision=1,
+        device_role=DeviceRole.SIMULATION,
         value_fn=lambda d: round(d.sim_savings.soc_pct, 2),
     ),
     MarstekTibberSensorDescription(
@@ -641,6 +645,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         native_unit_of_measurement=UnitOfPower.WATT,
         suggested_display_precision=0,
         icon="mdi:flash",
+        device_role=DeviceRole.SIMULATION,
         value_fn=lambda d: round(d.sim_savings.last_power_w, 1),
     ),
     MarstekTibberSensorDescription(
@@ -650,6 +655,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         native_unit_of_measurement=PRICE_UNIT,
         suggested_display_precision=4,
         icon="mdi:tag-outline",
+        device_role=DeviceRole.SIMULATION,
         value_fn=lambda d: round(d.sim_savings.avg_stored_price_eur_kwh, 5),
     ),
     MarstekTibberSensorDescription(
@@ -660,6 +666,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         native_unit_of_measurement=CURRENCY_EUR,
         suggested_display_precision=2,
         icon="mdi:piggy-bank-outline",
+        device_role=DeviceRole.SIMULATION,
         value_fn=lambda d: round(d.sim_savings.daily_savings_eur, 4),
         attrs_fn=lambda d: _savings_attrs(
             d.sim_savings, d.grid_power_w, d.grid_power_source
@@ -673,6 +680,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         native_unit_of_measurement=CURRENCY_EUR,
         suggested_display_precision=2,
         icon="mdi:cash-multiple",
+        device_role=DeviceRole.SIMULATION,
         value_fn=lambda d: round(d.sim_savings.total_savings_eur, 4),
     ),
     MarstekTibberSensorDescription(
@@ -683,6 +691,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         suggested_display_precision=3,
         icon="mdi:battery-charging",
+        device_role=DeviceRole.SIMULATION,
         value_fn=lambda d: round(d.sim_savings.total_charged_kwh, 4),
     ),
     MarstekTibberSensorDescription(
@@ -693,6 +702,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         suggested_display_precision=3,
         icon="mdi:battery-arrow-down",
+        device_role=DeviceRole.SIMULATION,
         value_fn=lambda d: round(d.sim_savings.total_discharged_kwh, 4),
     ),
     MarstekTibberSensorDescription(
@@ -700,6 +710,7 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         translation_key="simulated_daily_charge_cycles",
         state_class=SensorStateClass.TOTAL,
         icon="mdi:repeat-variant",
+        device_role=DeviceRole.SIMULATION,
         value_fn=lambda d: d.sim_savings.daily_charge_cycles,
         attrs_fn=lambda d: {
             "max_charge_cycles_per_day": d.config.max_charge_cycles_per_day,
@@ -948,9 +959,14 @@ EMULATOR_SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
         icon="mdi:lan-pending",
         entity_category=EntityCategory.DIAGNOSTIC,
         entity_registry_enabled_default=False,
+        device_role=DeviceRole.SHELLY_EMULATOR,
         value_fn=lambda d: round(d.shelly_udp_metrics.total_per_min, 1),
         attrs_fn=_shelly_udp_metrics_attrs,
     ),
+)
+
+PULSE_SENSOR_DESCRIPTIONS = tuple(
+    replace(desc, device_role=DeviceRole.PULSE) for desc in PULSE_SENSOR_DESCRIPTIONS
 )
 
 
@@ -983,7 +999,7 @@ class MarstekTibberSensor(MarstekTibberEntity, SensorEntity):
         description: MarstekTibberSensorDescription,
     ) -> None:
         """Initialize the sensor."""
-        super().__init__(coordinator, description.key)
+        super().__init__(coordinator, description.key, device_role=description.device_role)
         self.entity_description = description
 
     @property

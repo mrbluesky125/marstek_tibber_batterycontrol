@@ -73,3 +73,24 @@ def test_brand_icons_exist_and_have_valid_png_headers() -> None:
         data = path.read_bytes()
         # Standard PNG magic bytes
         assert data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_device_grouping_roles_and_unique_id_stability() -> None:
+    """Ensure logical sub-devices exist and entity unique_id pattern stays backward-compatible."""
+    entity_src = (COMP / "entity.py").read_text(encoding="utf-8")
+    assert 'self._attr_unique_id = f"{coordinator.entry.entry_id}_{key}"' in entity_src
+    for role in ("CONTROLLER", "SIMULATION", "PULSE", "SHELLY_EMULATOR"):
+        assert f"{role} =" in entity_src
+    assert "via_device=primary_id" in entity_src
+
+    # Verify sub-devices are actually wired across entity platforms
+    assert "DeviceRole.SIMULATION" in (COMP / "sensor.py").read_text(encoding="utf-8")
+    assert "DeviceRole.PULSE" in (COMP / "sensor.py").read_text(encoding="utf-8")
+    assert "DeviceRole.SHELLY_EMULATOR" in (COMP / "sensor.py").read_text(encoding="utf-8")
+    assert "DeviceRole.SIMULATION" in (COMP / "switch.py").read_text(encoding="utf-8")
+    assert "DeviceRole.SHELLY_EMULATOR" in (COMP / "switch.py").read_text(encoding="utf-8")
+    assert "DeviceRole.SIMULATION" in (COMP / "button.py").read_text(encoding="utf-8")
+    assert "DeviceRole.PULSE" in (COMP / "binary_sensor.py").read_text(encoding="utf-8")
+    assert "DeviceRole.SHELLY_EMULATOR" in (COMP / "binary_sensor.py").read_text(encoding="utf-8")
+    assert "EntityCategory.CONFIG" in (COMP / "number.py").read_text(encoding="utf-8")
+

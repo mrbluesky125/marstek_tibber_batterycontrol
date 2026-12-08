@@ -19,7 +19,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
 from .coordinator import CoordinatorData, MarstekTibberCoordinator
 from .core.models import ControlAction
-from .entity import MarstekTibberEntity
+from .entity import DeviceRole, MarstekTibberEntity
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -28,6 +28,7 @@ class MarstekTibberBinarySensorDescription(BinarySensorEntityDescription):
 
     is_on_fn: Callable[[CoordinatorData], bool]
     attrs_fn: Callable[[CoordinatorData], dict[str, Any]] | None = None
+    device_role: DeviceRole = DeviceRole.CONTROLLER
 
 
 def _shelly_emulator_attrs(data: CoordinatorData) -> dict[str, Any]:
@@ -77,6 +78,7 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[MarstekTibberBinarySensorDescription, ...] = (
         key="marstek_connected",
         translation_key="marstek_connected",
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:lan-connect",
         is_on_fn=lambda d: d.battery_status.available,
     ),
@@ -87,7 +89,9 @@ PULSE_BINARY_SENSOR_DESCRIPTIONS: tuple[MarstekTibberBinarySensorDescription, ..
         key="pulse_connected",
         translation_key="pulse_connected",
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:lan-connect",
+        device_role=DeviceRole.PULSE,
         is_on_fn=lambda d: d.pulse_status.available,
     ),
 )
@@ -99,6 +103,7 @@ EMULATOR_BINARY_SENSOR_DESCRIPTIONS: tuple[MarstekTibberBinarySensorDescription,
         device_class=BinarySensorDeviceClass.RUNNING,
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:broadcast",
+        device_role=DeviceRole.SHELLY_EMULATOR,
         is_on_fn=lambda d: d.shelly_emulator_status.running,
         attrs_fn=_shelly_emulator_attrs,
     ),
@@ -136,7 +141,7 @@ class MarstekTibberBinarySensor(MarstekTibberEntity, BinarySensorEntity):
         description: MarstekTibberBinarySensorDescription,
     ) -> None:
         """Initialize the binary sensor."""
-        super().__init__(coordinator, description.key)
+        super().__init__(coordinator, description.key, device_role=description.device_role)
         self.entity_description = description
 
     @property
