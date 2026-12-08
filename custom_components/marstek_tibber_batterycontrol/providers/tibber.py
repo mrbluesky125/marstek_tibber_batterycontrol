@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -11,6 +13,7 @@ from ..const import (
     TIBBER_PRICE_CACHE_TTL_SECONDS,
     TIBBER_TOMORROW_RETRY_HOUR,
 )
+from ..core.metrics import ChannelMetricsSnapshot, ChannelMetricsTracker
 from ..core.models import PriceSlot
 from .base import (
     PriceHome,
@@ -129,47 +132,72 @@ class TibberGraphQLProvider:
         self._cached_home_id: str | None = None
         self._cached_has_tomorrow: bool = False
         self._last_resolution: str = "QUARTER_HOURLY"
+        self._metrics = ChannelMetricsTracker()
 
     @property
     def last_resolution(self) -> str:
         """Return the last successfully queried Tibber price resolution."""
         return self._last_resolution
 
-    async def _execute_query(self, query: str) -> dict[str, Any]:
+    def get_metrics(self) -> ChannelMetricsSnapshot:
+        """Return an immutable snapshot of Tibber Cloud GraphQL API metrics."""
+        return self._metrics.snapshot()
+
+    async def _execute_query(self, query: str, *, operation: str = "graphql") -> dict[str, Any]:
         """Execute a GraphQL POST query against Tibber."""
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
         }
+        req_body = {"query": query}
+        started = time.monotonic()
+        self._metrics.record_tx(
+            method=operation, nbytes=len(json.dumps(req_body).encode("utf-8"))
+        )
         try:
             async with self._session.post(
                 self._api_url,
-                json={"query": query},
+                json=req_body,
                 headers=headers,
                 timeout=15,
             ) as response:
                 if response.status in (401, 403):
+                    self._metrics.record_error(method=operation)
                     raise PriceProviderAuthError(
                         f"Tibber API rejected access token (HTTP {response.status})"
                     )
                 if response.status >= 400:
+                    self._metrics.record_error(method=operation)
                     body = await response.text()
                     raise PriceProviderConnectionError(
                         f"Tibber API returned HTTP {response.status}: {body[:200]}"
                     )
                 payload = await response.json()
+                self._metrics.record_rx(
+                    method=operation,
+                    nbytes=len(json.dumps(payload).encode("utf-8")),
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                )
         except PriceProviderError:
             raise
+        except TimeoutError as err:
+            self._metrics.record_timeout(method=operation)
+            raise PriceProviderConnectionError(
+                f"Failed to contact Tibber API: {err}"
+            ) from err
         except Exception as err:
+            self._metrics.record_error(method=operation)
             raise PriceProviderConnectionError(
                 f"Failed to contact Tibber API: {err}"
             ) from err
 
         if not isinstance(payload, dict):
+            self._metrics.record_error(method=operation)
             raise PriceProviderError("Unexpected non-object JSON response from Tibber API")
 
         errors = payload.get("errors")
         if errors:
+            self._metrics.record_error(method=operation)
             messages = [
                 str(e.get("message", e)) if isinstance(e, dict) else str(e)
                 for e in errors
@@ -182,12 +210,13 @@ class TibberGraphQLProvider:
 
         data = payload.get("data")
         if not isinstance(data, dict):
+            self._metrics.record_error(method=operation)
             raise PriceProviderError("Tibber GraphQL response missing 'data' field")
         return data
 
     async def async_get_homes(self) -> list[PriceHome]:
         """Fetch all homes associated with the Tibber access token."""
-        data = await self._execute_query(_HOMES_QUERY)
+        data = await self._execute_query(_HOMES_QUERY, operation="Homes")
         viewer = data.get("viewer") or {}
         raw_homes = viewer.get("homes") or []
 
@@ -240,6 +269,7 @@ class TibberGraphQLProvider:
         """Return today's and tomorrow's electricity price slots from Tibber."""
         current_time = now if now is not None else datetime.now(UTC)
         if not force_refresh and self._is_cache_fresh(current_time, home_id):
+            self._metrics.record_skipped(method="PriceInfo")
             return list(self._cached_prices)
 
         try:
@@ -250,6 +280,7 @@ class TibberGraphQLProvider:
             raise
         except PriceProviderError as err:
             if self._cached_prices:
+                self._metrics.record_skipped(method="stale_fallback")
                 _LOGGER.warning(
                     "Tibber price fetch failed (%s); falling back to cached prices", err
                 )
@@ -269,7 +300,7 @@ class TibberGraphQLProvider:
         for resolution, default_minutes in (("QUARTER_HOURLY", 15), ("HOURLY", 60)):
             query = _PRICES_QUERY_TEMPLATE.format(resolution=resolution)
             try:
-                data = await self._execute_query(query)
+                data = await self._execute_query(query, operation=f"PriceInfo:{resolution}")
             except PriceProviderAuthError:
                 raise
             except PriceProviderError as err:

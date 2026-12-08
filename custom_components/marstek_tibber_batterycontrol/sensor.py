@@ -258,6 +258,116 @@ def _pulse_status_attrs(data: CoordinatorData) -> dict[str, Any]:
     return attrs
 
 
+def _marstek_udp_metrics_attrs(data: CoordinatorData) -> dict[str, Any]:
+    m = data.marstek_udp_metrics
+    writes_sent = m.methods.get("ES.SetMode", {}).get("tx", 0)
+    return {
+        "rate_per_min": round(m.total_per_min, 1),
+        "tx_per_min": m.tx_per_min,
+        "rx_per_min": m.rx_per_min,
+        "success_rate_pct": m.success_rate_pct,
+        "avg_latency_ms": m.avg_latency_ms,
+        "last_latency_ms": m.last_latency_ms,
+        "timeouts": m.timeouts,
+        "retries": m.retries,
+        "errors": m.errors,
+        "writes_sent": writes_sent,
+        "writes_skipped": m.skipped,
+        "consecutive_failures": data.marstek_consecutive_failures,
+        "tx_packets": m.tx_count,
+        "rx_packets": m.rx_count,
+        "tx_bytes": m.tx_bytes,
+        "rx_bytes": m.rx_bytes,
+        "last_activity_at": (
+            m.last_activity_at.isoformat() if m.last_activity_at else None
+        ),
+        "methods": {k: dict(v) for k, v in m.methods.items()},
+    }
+
+
+def _shelly_udp_metrics_attrs(data: CoordinatorData) -> dict[str, Any]:
+    m = data.shelly_udp_metrics
+    s = data.shelly_emulator_status
+    return {
+        "enabled": s.enabled,
+        "running": s.running,
+        "rate_per_min": round(m.total_per_min, 1),
+        "rx_per_min": m.rx_per_min,
+        "tx_per_min": m.tx_per_min,
+        "coalesced_packets": m.skipped,
+        "ignored_packets": m.ignored,
+        "errors": m.errors,
+        "rx_packets": m.rx_count,
+        "tx_packets": m.tx_count,
+        "rx_bytes": m.rx_bytes,
+        "tx_bytes": m.tx_bytes,
+        "bound_ports": list(s.bound_ports),
+        "last_client_ip": s.last_client_ip,
+        "last_activity_at": (
+            m.last_activity_at.isoformat() if m.last_activity_at else None
+        ),
+        "methods": {k: dict(v) for k, v in m.methods.items()},
+    }
+
+
+def _pulse_http_metrics_attrs(data: CoordinatorData) -> dict[str, Any]:
+    m = data.pulse_http_metrics
+    return {
+        "configured": data.pulse_status.configured,
+        "req_per_min": round(m.tx_per_min, 1),
+        "success_rate_pct": m.success_rate_pct,
+        "avg_latency_ms": m.avg_latency_ms,
+        "last_latency_ms": m.last_latency_ms,
+        "cache_hits": m.skipped,
+        "decode_retries": m.retries,
+        "timeouts": m.timeouts,
+        "errors": m.errors,
+        "tx_requests": m.tx_count,
+        "ok_responses": m.rx_count,
+        "rx_bytes": m.rx_bytes,
+        "last_activity_at": (
+            m.last_activity_at.isoformat() if m.last_activity_at else None
+        ),
+        "endpoints": {k: dict(v) for k, v in m.methods.items()},
+    }
+
+
+def _tibber_api_metrics_attrs(data: CoordinatorData) -> dict[str, Any]:
+    m = data.tibber_api_metrics
+    return {
+        "req_per_min": round(m.tx_per_min, 1),
+        "success_rate_pct": m.success_rate_pct,
+        "avg_latency_ms": m.avg_latency_ms,
+        "last_latency_ms": m.last_latency_ms,
+        "cache_hits": m.skipped,
+        "timeouts": m.timeouts,
+        "errors": m.errors,
+        "tx_requests": m.tx_count,
+        "ok_responses": m.rx_count,
+        "tx_bytes": m.tx_bytes,
+        "rx_bytes": m.rx_bytes,
+        "last_activity_at": (
+            m.last_activity_at.isoformat() if m.last_activity_at else None
+        ),
+        "methods": {k: dict(v) for k, v in m.methods.items()},
+    }
+
+
+def _communication_traffic_attrs(data: CoordinatorData) -> dict[str, Any]:
+    marstek = data.marstek_udp_metrics
+    shelly = data.shelly_udp_metrics
+    pulse = data.pulse_http_metrics
+    tibber = data.tibber_api_metrics
+    return {
+        "udp_pkt_per_min": round(marstek.total_per_min + shelly.total_per_min, 1),
+        "http_req_per_min": round(pulse.tx_per_min + tibber.tx_per_min, 1),
+        "marstek_udp": _marstek_udp_metrics_attrs(data),
+        "shelly_udp": _shelly_udp_metrics_attrs(data),
+        "pulse_local_http": _pulse_http_metrics_attrs(data),
+        "tibber_cloud_api": _tibber_api_metrics_attrs(data),
+    }
+
+
 SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
     # --- Planning, Future Windows & Switching Log ---
     MarstekTibberSensorDescription(
@@ -583,6 +693,57 @@ SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
             "planned_charge_cycles_today": d.plan.planned_charge_cycles_today,
         },
     ),
+    # --- Communication Channel Diagnostics (grouped by default to keep entity list clean) ---
+    MarstekTibberSensorDescription(
+        key="communication_traffic",
+        translation_key="communication_traffic",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement="msg/min",
+        suggested_display_precision=1,
+        icon="mdi:swap-horizontal",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda d: round(
+            d.marstek_udp_metrics.total_per_min
+            + d.shelly_udp_metrics.total_per_min
+            + d.pulse_http_metrics.tx_per_min
+            + d.tibber_api_metrics.tx_per_min,
+            1,
+        ),
+        attrs_fn=_communication_traffic_attrs,
+    ),
+    MarstekTibberSensorDescription(
+        key="marstek_udp_rate",
+        translation_key="marstek_udp_rate",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement="pkt/min",
+        suggested_display_precision=1,
+        icon="mdi:swap-horizontal",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        value_fn=lambda d: round(d.marstek_udp_metrics.total_per_min, 1),
+        attrs_fn=_marstek_udp_metrics_attrs,
+    ),
+    MarstekTibberSensorDescription(
+        key="marstek_udp_success_rate",
+        translation_key="marstek_udp_success_rate",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        suggested_display_precision=1,
+        icon="mdi:check-network-outline",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        value_fn=lambda d: d.marstek_udp_metrics.success_rate_pct,
+        attrs_fn=lambda d: {
+            "tx_packets": d.marstek_udp_metrics.tx_count,
+            "rx_packets": d.marstek_udp_metrics.rx_count,
+            "timeouts": d.marstek_udp_metrics.timeouts,
+            "retries": d.marstek_udp_metrics.retries,
+            "errors": d.marstek_udp_metrics.errors,
+            "avg_latency_ms": d.marstek_udp_metrics.avg_latency_ms,
+            "last_latency_ms": d.marstek_udp_metrics.last_latency_ms,
+            "consecutive_failures": d.marstek_consecutive_failures,
+        },
+    ),
 )
 
 # --- Optional Tibber Pulse Local Smart Meter Sensors (registered when Pulse Bridge is configured) ---
@@ -748,6 +909,34 @@ PULSE_SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
             "bridge_fw_version": d.pulse_status.bridge_fw_version,
         },
     ),
+    MarstekTibberSensorDescription(
+        key="pulse_http_rate",
+        translation_key="pulse_http_rate",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement="req/min",
+        suggested_display_precision=1,
+        icon="mdi:web-sync",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        value_fn=lambda d: round(d.pulse_http_metrics.tx_per_min, 1),
+        attrs_fn=_pulse_http_metrics_attrs,
+    ),
+)
+
+# --- Optional Shelly Pro 3EM UDP Emulator Traffic Sensor (disabled by default; grouped in communication_traffic) ---
+EMULATOR_SENSOR_DESCRIPTIONS: tuple[MarstekTibberSensorDescription, ...] = (
+    MarstekTibberSensorDescription(
+        key="shelly_udp_rate",
+        translation_key="shelly_udp_rate",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement="pkt/min",
+        suggested_display_precision=1,
+        icon="mdi:lan-pending",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        value_fn=lambda d: round(d.shelly_udp_metrics.total_per_min, 1),
+        attrs_fn=_shelly_udp_metrics_attrs,
+    ),
 )
 
 
@@ -761,6 +950,8 @@ async def async_setup_entry(
     descriptions: list[MarstekTibberSensorDescription] = list(SENSOR_DESCRIPTIONS)
     if coordinator.pulse_enabled:
         descriptions.extend(PULSE_SENSOR_DESCRIPTIONS)
+    if coordinator.shelly_emulator_available:
+        descriptions.extend(EMULATOR_SENSOR_DESCRIPTIONS)
     async_add_entities(
         MarstekTibberSensor(coordinator, description)
         for description in descriptions

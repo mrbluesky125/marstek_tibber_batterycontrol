@@ -21,6 +21,7 @@ from ..const import (
     MARSTEK_UDP_RETRIES,
     MARSTEK_UDP_TIMEOUT_SECONDS,
 )
+from ..core.metrics import ChannelMetricsSnapshot, ChannelMetricsTracker
 from ..core.models import (
     BatteryCommand,
     BatteryStatus,
@@ -238,6 +239,7 @@ class MarstekUdpDriver:
         self._last_good_status: BatteryStatus | None = None
         self._last_good_monotonic: float = 0.0
         self._consecutive_failures: int = 0
+        self._metrics = ChannelMetricsTracker()
 
     @property
     def host(self) -> str:
@@ -253,6 +255,15 @@ class MarstekUdpDriver:
     def is_configured(self) -> bool:
         """Return True if a physical Marstek host address is configured."""
         return bool(self._host)
+
+    @property
+    def consecutive_failures(self) -> int:
+        """Return consecutive full-poll UDP failures since the last successful reply."""
+        return self._consecutive_failures
+
+    def get_metrics(self) -> ChannelMetricsSnapshot:
+        """Return an immutable snapshot of Marstek UDP packet/rate/latency metrics."""
+        return self._metrics.snapshot()
 
     def reset_live_state(self) -> None:
         """Reset cached live mode/rate-limit state when toggling simulation or override."""
@@ -274,7 +285,10 @@ class MarstekUdpDriver:
         last_err: BatteryDriverError | None = None
         async with self._lock:
             loop = asyncio.get_running_loop()
-            for _attempt in range(self._retries + 1):
+            for attempt in range(self._retries + 1):
+                if attempt > 0:
+                    self._metrics.record_retry(method=method)
+
                 if self._inter_request_delay_s > 0 and self._last_rpc_monotonic > 0:
                     elapsed = time.monotonic() - self._last_rpc_monotonic
                     if elapsed < self._inter_request_delay_s:
@@ -289,24 +303,33 @@ class MarstekUdpDriver:
 
                 protocol = _SingleReplyUdpProtocol(loop)
                 transport: asyncio.DatagramTransport | None = None
+                send_started = time.monotonic()
                 try:
                     transport, _ = await loop.create_datagram_endpoint(
                         lambda p=protocol: p,
                         remote_addr=(self._host, self._port),
                     )
+                    send_started = time.monotonic()
                     transport.sendto(encoded)
+                    self._metrics.record_tx(method=method, nbytes=len(encoded))
                     raw = await asyncio.wait_for(protocol.future, timeout=self._timeout_s)
                 except TimeoutError as err:
+                    self._metrics.record_timeout(method=method)
                     last_err = BatteryDriverError(
                         f"UDP timeout waiting for {method} from {self._host}:{self._port}"
                     )
                     last_err.__cause__ = err
                 except OSError as err:
+                    self._metrics.record_error(method=method)
                     last_err = BatteryDriverError(
                         f"UDP network error for {method} ({self._host}:{self._port}): {err}"
                     )
                     last_err.__cause__ = err
                 else:
+                    latency_ms = (time.monotonic() - send_started) * 1000.0
+                    self._metrics.record_rx(
+                        method=method, nbytes=len(raw), latency_ms=latency_ms
+                    )
                     last_err = None
                     break
                 finally:
@@ -320,18 +343,22 @@ class MarstekUdpDriver:
         try:
             response = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            self._metrics.record_error(method=method)
             raise BatteryDriverError(f"Invalid JSON response for {method}: {err}") from err
 
         if not isinstance(response, dict):
+            self._metrics.record_error(method=method)
             raise BatteryDriverError(f"Unexpected non-dict UDP response for {method}")
 
         if "error" in response and response["error"] is not None:
+            self._metrics.record_error(method=method)
             raise BatteryDriverError(
                 f"Marstek RPC error on {method}: {response['error']}"
             )
 
         result = response.get("result")
         if not isinstance(result, dict):
+            self._metrics.record_error(method=method)
             raise BatteryDriverError(
                 f"Marstek RPC response for {method} missing 'result' object"
             )
@@ -660,6 +687,7 @@ class MarstekUdpDriver:
 
         # Auto mode should only be sent once on transition (or if battery drifted out of Auto)
         if cmd.mode == "Auto" and self._last_live_mode == "Auto" and mode_matches_observed:
+            self._metrics.record_skipped(method="ES.SetMode")
             return BatteryCommand(
                 action=cmd.action,
                 mode=cmd.mode,
@@ -681,6 +709,7 @@ class MarstekUdpDriver:
             and self._last_set_mode_monotonic > 0
             and (now_mono - self._last_set_mode_monotonic) < self._passive_refresh_interval_s
         ):
+            self._metrics.record_skipped(method="ES.SetMode")
             return BatteryCommand(
                 action=cmd.action,
                 mode=cmd.mode,
@@ -696,6 +725,7 @@ class MarstekUdpDriver:
             self._last_set_mode_monotonic > 0
             and (now_mono - self._last_set_mode_monotonic) < self._min_set_mode_interval_s
         ):
+            self._metrics.record_skipped(method="ES.SetMode")
             _LOGGER.debug(
                 "Skipping ES.SetMode rate-limited write (action=%s)", cmd.action.value
             )

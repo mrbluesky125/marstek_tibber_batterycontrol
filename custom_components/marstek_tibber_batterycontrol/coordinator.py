@@ -79,6 +79,7 @@ from .const import (
 )
 from .core.live_metering import LiveMeteringTracker
 from .core.load_profile import AdaptiveLoadProfile
+from .core.metrics import ChannelMetricsSnapshot
 from .core.models import (
     BatteryCommand,
     BatteryStatus,
@@ -113,6 +114,16 @@ _LOGGER = logging.getLogger(__name__)
 _PERSIST_INTERVAL_SECONDS = 300.0
 
 
+def _read_metrics_snapshot(obj: Any) -> ChannelMetricsSnapshot:
+    """Safely extract a ChannelMetricsSnapshot from a driver or provider."""
+    getter = getattr(obj, "get_metrics", None)
+    if callable(getter):
+        snap = getter()
+        if isinstance(snap, ChannelMetricsSnapshot):
+            return snap
+    return ChannelMetricsSnapshot()
+
+
 @dataclass(slots=True)
 class CoordinatorData:
     """Snapshot exposed to all Home Assistant entities."""
@@ -136,6 +147,19 @@ class CoordinatorData:
     switch_history: list[SwitchingEvent] = field(default_factory=list)
     price_resolution: str = "QUARTER_HOURLY"
     last_error: str | None = None
+    marstek_udp_metrics: ChannelMetricsSnapshot = field(
+        default_factory=ChannelMetricsSnapshot
+    )
+    marstek_consecutive_failures: int = 0
+    shelly_udp_metrics: ChannelMetricsSnapshot = field(
+        default_factory=ChannelMetricsSnapshot
+    )
+    pulse_http_metrics: ChannelMetricsSnapshot = field(
+        default_factory=ChannelMetricsSnapshot
+    )
+    tibber_api_metrics: ChannelMetricsSnapshot = field(
+        default_factory=ChannelMetricsSnapshot
+    )
 
     @property
     def savings(self) -> SavingsState:
@@ -932,4 +956,11 @@ class MarstekTibberCoordinator(DataUpdateCoordinator[CoordinatorData]):
             switch_history=list(self.switch_history),
             price_resolution=str(resolution),
             last_error=last_error,
+            marstek_udp_metrics=_read_metrics_snapshot(self.battery_driver),
+            marstek_consecutive_failures=int(
+                getattr(self.battery_driver, "consecutive_failures", 0)
+            ),
+            shelly_udp_metrics=_read_metrics_snapshot(self.shelly_emulator),
+            pulse_http_metrics=_read_metrics_snapshot(self.pulse_client),
+            tibber_api_metrics=_read_metrics_snapshot(self.price_provider),
         )

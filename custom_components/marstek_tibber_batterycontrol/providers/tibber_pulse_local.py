@@ -29,6 +29,7 @@ from ..const import (
     PULSE_METRICS_INTERVAL_SECONDS,
     PULSE_NODES_INTERVAL_SECONDS,
 )
+from ..core.metrics import ChannelMetricsSnapshot, ChannelMetricsTracker
 from ..core.models import PulseLocalStatus
 
 try:  # Use aiohttp.ClientTimeout in Home Assistant when available
@@ -803,6 +804,11 @@ class TibberPulseLocalClient:
         self._live_lock = asyncio.Lock()
         self._last_live_status: PulseLocalStatus | None = None
         self._last_live_monotonic: float = 0.0
+        self._metrics = ChannelMetricsTracker()
+
+    def get_metrics(self) -> ChannelMetricsSnapshot:
+        """Return an immutable snapshot of Tibber Pulse Local HTTP request metrics."""
+        return self._metrics.snapshot()
 
     @property
     def host(self) -> str:
@@ -853,6 +859,9 @@ class TibberPulseLocalClient:
         """Probe ``/test.json`` once to select classic vs FW ≥ 1794 endpoint URLs."""
         if self._fw_detected:
             return
+        endpoint = "/test.json"
+        started = time.monotonic()
+        self._metrics.record_tx(method=endpoint)
         try:
             async with self._session.get(
                 self.test_url,
@@ -861,11 +870,17 @@ class TibberPulseLocalClient:
                 timeout=_make_timeout(self._timeout_s),
             ) as response:
                 if response.status in (401, 403):
+                    self._metrics.record_error(method=endpoint)
                     raise PulseLocalAuthError(
                         f"Tibber Pulse Bridge rejected credentials (HTTP {response.status})"
                     )
                 if response.status < 400:
                     text = await response.text(errors="ignore")
+                    self._metrics.record_rx(
+                        method=endpoint,
+                        nbytes=len(text.encode("utf-8", errors="ignore")),
+                        latency_ms=(time.monotonic() - started) * 1000.0,
+                    )
                     test_obj = _extract_json_object(text)
                     if test_obj and isinstance(test_obj.get("esp32_fw_v"), str):
                         fw_str = test_obj["esp32_fw_v"].strip()
@@ -875,10 +890,13 @@ class TibberPulseLocalClient:
                             self._use_new_endpoints = fw_num >= _FW_NEW_ENDPOINTS_MIN
                         except ValueError:
                             self._use_new_endpoints = False
+                else:
+                    self._metrics.record_error(method=endpoint)
                 self._fw_detected = True
         except PulseLocalAuthError:
             raise
         except Exception as err:
+            self._metrics.record_error(method=endpoint)
             # Transient probe failure -> use classic URLs for now and retry probe next poll
             _LOGGER.debug("Tibber Pulse firmware probe skipped (%s); trying classic endpoints", err)
 
@@ -897,6 +915,11 @@ class TibberPulseLocalClient:
         delay_s = self._retry_delay_s if retry_delay_s is None else max(0.0, float(retry_delay_s))
 
         for attempt in range(retries):
+            endpoint = "/node_data.json" if self._use_new_endpoints else "/data.json"
+            if attempt > 0:
+                self._metrics.record_retry(method=endpoint)
+            started = time.monotonic()
+            self._metrics.record_tx(method=endpoint)
             try:
                 async with self._session.get(
                     self.data_url,
@@ -905,12 +928,19 @@ class TibberPulseLocalClient:
                     timeout=_make_timeout(req_timeout),
                 ) as response:
                     if response.status in (401, 403):
+                        self._metrics.record_error(method=endpoint)
                         raise PulseLocalAuthError(
                             f"Tibber Pulse Bridge rejected credentials (HTTP {response.status})"
                         )
                     if response.status == 404 and not tried_endpoint_fallback:
+                        self._metrics.record_error(method=endpoint)
                         tried_endpoint_fallback = True
                         self._use_new_endpoints = not self._use_new_endpoints
+                        fb_endpoint = (
+                            "/node_data.json" if self._use_new_endpoints else "/data.json"
+                        )
+                        fb_started = time.monotonic()
+                        self._metrics.record_tx(method=fb_endpoint)
                         async with self._session.get(
                             self.data_url,
                             headers=self._headers,
@@ -918,34 +948,56 @@ class TibberPulseLocalClient:
                             timeout=_make_timeout(req_timeout),
                         ) as fallback_resp:
                             if fallback_resp.status in (401, 403):
+                                self._metrics.record_error(method=fb_endpoint)
                                 raise PulseLocalAuthError(
                                     f"Tibber Pulse Bridge rejected credentials (HTTP {fallback_resp.status})"
                                 )
                             if fallback_resp.status == 404:
+                                self._metrics.record_error(method=fb_endpoint)
                                 self._use_new_endpoints = not self._use_new_endpoints
                                 raise PulseLocalConnectionError(
                                     f"Tibber Pulse Bridge returned HTTP 404 for {self.data_url} "
                                     f"(check node_id={self._node_id})"
                                 )
                             if fallback_resp.status >= 400:
+                                self._metrics.record_error(method=fb_endpoint)
                                 raise PulseLocalConnectionError(
                                     f"Tibber Pulse Bridge returned HTTP {fallback_resp.status}"
                                 )
                             raw_bytes = await fallback_resp.read()
+                            self._metrics.record_rx(
+                                method=fb_endpoint,
+                                nbytes=len(raw_bytes),
+                                latency_ms=(time.monotonic() - fb_started) * 1000.0,
+                            )
+                            endpoint = fb_endpoint
                     elif response.status == 404:
+                        self._metrics.record_error(method=endpoint)
                         raise PulseLocalConnectionError(
                             f"Tibber Pulse Bridge returned HTTP 404 for {self.data_url} "
                             f"(check node_id={self._node_id})"
                         )
                     elif response.status >= 400:
+                        self._metrics.record_error(method=endpoint)
                         raise PulseLocalConnectionError(
                             f"Tibber Pulse Bridge returned HTTP {response.status}"
                         )
                     else:
                         raw_bytes = await response.read()
+                        self._metrics.record_rx(
+                            method=endpoint,
+                            nbytes=len(raw_bytes),
+                            latency_ms=(time.monotonic() - started) * 1000.0,
+                        )
             except (PulseLocalAuthError, PulseLocalConnectionError):
                 raise
+            except TimeoutError as err:
+                self._metrics.record_timeout(method=endpoint)
+                raise PulseLocalConnectionError(
+                    f"Could not reach Tibber Pulse Bridge at {self._host}: {err}"
+                ) from err
             except Exception as err:
+                self._metrics.record_error(method=endpoint)
                 raise PulseLocalConnectionError(
                     f"Could not reach Tibber Pulse Bridge at {self._host}: {err}"
                 ) from err
@@ -964,6 +1016,7 @@ class TibberPulseLocalClient:
                     if delay_s > 0:
                         await asyncio.sleep(delay_s)
 
+        self._metrics.record_error(method=endpoint)
         raise PulseLocalParseError(
             f"Failed to decode Tibber Pulse data after {retries} attempts: "
             f"{last_parse_error}"
@@ -977,6 +1030,8 @@ class TibberPulseLocalClient:
             now_mono - self._last_nodes_fetch >= PULSE_NODES_INTERVAL_SECONDS
         ):
             self._last_nodes_fetch = now_mono
+            started = time.monotonic()
+            self._metrics.record_tx(method="/nodes.json")
             try:
                 async with self._session.get(
                     self.nodes_url,
@@ -986,17 +1041,28 @@ class TibberPulseLocalClient:
                 ) as response:
                     if response.status == 200:
                         nodes = await response.json(content_type=None)
+                        self._metrics.record_rx(
+                            method="/nodes.json",
+                            nbytes=len(json.dumps(nodes).encode("utf-8")),
+                            latency_ms=(time.monotonic() - started) * 1000.0,
+                        )
                         if isinstance(nodes, list):
                             matched = self._select_node_entry(nodes)
                             if matched is not None:
                                 self._cached_node_info = matched
+                    else:
+                        self._metrics.record_error(method="/nodes.json")
             except Exception as err:
+                self._metrics.record_error(method="/nodes.json")
                 _LOGGER.debug("Optional Tibber Pulse /nodes.json fetch failed: %s", err)
 
         if force or self._last_metrics_fetch == 0.0 or (
             now_mono - self._last_metrics_fetch >= PULSE_METRICS_INTERVAL_SECONDS
         ):
             self._last_metrics_fetch = now_mono
+            metrics_ep = "/node_metrics.json" if self._use_new_endpoints else "/metrics.json"
+            started = time.monotonic()
+            self._metrics.record_tx(method=metrics_ep)
             try:
                 async with self._session.get(
                     self.metrics_url,
@@ -1006,9 +1072,17 @@ class TibberPulseLocalClient:
                 ) as response:
                     if response.status == 200:
                         metrics = await response.json(content_type=None)
+                        self._metrics.record_rx(
+                            method=metrics_ep,
+                            nbytes=len(json.dumps(metrics).encode("utf-8")),
+                            latency_ms=(time.monotonic() - started) * 1000.0,
+                        )
                         if isinstance(metrics, dict):
                             self._cached_metrics = metrics
+                    else:
+                        self._metrics.record_error(method=metrics_ep)
             except Exception as err:
+                self._metrics.record_error(method=metrics_ep)
                 _LOGGER.debug("Optional Tibber Pulse metrics fetch failed: %s", err)
 
     def _select_node_entry(self, nodes: list[Any]) -> dict[str, Any] | None:
@@ -1069,6 +1143,7 @@ class TibberPulseLocalClient:
                 and self._last_live_status.available
                 and (now_mono - self._last_live_monotonic) < max_age_s
             ):
+                self._metrics.record_skipped(method="live_cache")
                 return self._last_live_status
 
             try:
@@ -1098,6 +1173,7 @@ class TibberPulseLocalClient:
                     and self._last_live_status.available
                     and (time.monotonic() - self._last_live_monotonic) < stale_fallback_s
                 ):
+                    self._metrics.record_skipped(method="stale_fallback")
                     _LOGGER.debug(
                         "Tibber Pulse fast poll glitch (%s); serving recent cached reading",
                         err,

@@ -29,6 +29,7 @@ from ..const import (
     SHELLY_EMULATOR_LIVE_CACHE_SECONDS,
     SHELLY_EMULATOR_STALE_LIMIT_SECONDS,
 )
+from ..core.metrics import ChannelMetricsSnapshot, ChannelMetricsTracker
 from ..core.models import PulseLocalStatus, ShellyEmulatorStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -222,6 +223,11 @@ class ShellyPro3EmUdpEmulator:
         self._last_sent_total_power_w: float | None = None
         self._last_sent_phases_w: tuple[float, float, float] | None = None
         self._last_error: str | None = None
+        self._metrics = ChannelMetricsTracker()
+
+    def get_metrics(self) -> ChannelMetricsSnapshot:
+        """Return an immutable snapshot of Shelly emulator UDP packet/rate metrics."""
+        return self._metrics.snapshot()
 
     @property
     def device_id(self) -> str:
@@ -505,13 +511,16 @@ class ShellyPro3EmUdpEmulator:
         try:
             request = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
+            self._metrics.record_ignored(nbytes=len(data))
             _LOGGER.debug("Ignoring non-JSON UDP packet on port %d from %s", local_port, addr)
             return
 
         if not isinstance(request, dict) or not request.get("method"):
+            self._metrics.record_ignored(nbytes=len(data))
             return
 
         method = str(request.get("method"))
+        self._metrics.record_rx(method=method, nbytes=len(data))
         client_key = (addr[0], local_port)
 
         # Static metadata queries never need a fresh meter poll or coalescing
@@ -521,6 +530,7 @@ class ShellyPro3EmUdpEmulator:
             # Coalesce duplicate polls from the same battery while a reading is in flight
             # so closed-loop zero-export control never receives a burst of stale replies.
             if client_key in self._inflight_clients:
+                self._metrics.record_skipped(method=method)
                 _LOGGER.debug(
                     "Coalescing concurrent %s poll from %s:%d on UDP port %d",
                     method,
@@ -537,6 +547,7 @@ class ShellyPro3EmUdpEmulator:
                 try:
                     pulse_status = await self._reading_provider()
                 except Exception as err:
+                    self._metrics.record_error(method=method)
                     self._last_error = str(err)
                     _LOGGER.warning("Shelly UDP emulator failed to read Pulse Local: %s", err)
                     return
@@ -548,6 +559,7 @@ class ShellyPro3EmUdpEmulator:
             payload = json.dumps(reply, separators=(",", ":")).encode("utf-8")
             if self._running:
                 transport.sendto(payload, addr)
+                self._metrics.record_tx(method=method, nbytes=len(payload))
                 self._requests_served += 1
                 self._last_client_ip = addr[0]
                 self._last_client_port = addr[1]

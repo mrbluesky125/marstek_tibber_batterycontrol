@@ -138,7 +138,12 @@
       "pulse_import_total": { "name": "Grid Import Total (Pulse Local)" },
       "pulse_export_total": { "name": "Grid Export Total (Pulse Local)" },
       "pulse_battery": { "name": "Tibber Pulse Battery" },
-      "pulse_signal_strength": { "name": "Tibber Pulse Signal Strength" }
+      "pulse_signal_strength": { "name": "Tibber Pulse Signal Strength" },
+      "communication_traffic": { "name": "Communication Traffic" },
+      "pulse_http_rate": { "name": "Tibber Pulse Local HTTP Traffic" },
+      "marstek_udp_rate": { "name": "Marstek UDP Traffic" },
+      "marstek_udp_success_rate": { "name": "Marstek UDP Success Rate" },
+      "shelly_udp_rate": { "name": "Shelly 3EM Emulator UDP Traffic" }
     },
     "binary_sensor": {
       "charging_active": { "name": "Charging Active" },
